@@ -346,7 +346,7 @@ class CudaPlanPreparation:
         )
         self._average_surface_poles(
             (1,),
-            (1,),
+            (256,),
             (
                 self._surface_endpoint["wet_start"],
                 self._surface_endpoint["wet_end"],
@@ -400,7 +400,7 @@ class CudaPlanPreparation:
         )
         self._tpcore_pressure_delta_sum(
             (1,),
-            (1,),
+            (256,),
             (
                 s["xfix"],
                 s["pressure_delta"],
@@ -422,7 +422,7 @@ class CudaPlanPreparation:
         )
         self._tpcore_average_pressure(
             (1,),
-            (1,),
+            (256,),
             (
                 s["p1"],
                 s["p2"],
@@ -490,7 +490,7 @@ class CudaPlanPreparation:
         )
         self._tpcore_pressure_delta_sum(
             (1,),
-            (1,),
+            (256,),
             (
                 s["xfix"],
                 s["pressure_delta"],
@@ -565,7 +565,7 @@ class CudaPlanPreparation:
         )
         self._tpcore_average_pressure(
             (1,),
-            (1,),
+            (256,),
             (
                 s["p1"],
                 s["p2"],
@@ -711,7 +711,7 @@ class CudaPlanPreparation:
         threads = 128
         self._compute_vdiff_start(
             (1,),
-            (1,),
+            (256,),
             (
                 self._met["wet_end"],
                 self._hyai,

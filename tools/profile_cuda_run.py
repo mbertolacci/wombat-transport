@@ -547,16 +547,16 @@ def _install_instrumentation(profiler: RunProfiler) -> None:
         (
             ("_horizontal_poles", "kernel.tpcore_horizontal_poles"),
             (
-                "_horizontal_initialize",
-                "kernel.tpcore_horizontal_initialize",
+                "_horizontal_zonal_fused",
+                "kernel.tpcore_horizontal_zonal_fused",
             ),
             (
-                "_horizontal_zonal_warp",
-                "kernel.tpcore_horizontal_zonal_warp",
+                "_horizontal_meridional_fused",
+                "kernel.tpcore_horizontal_meridional_fused",
             ),
             (
-                "_horizontal_meridional",
-                "kernel.tpcore_horizontal_meridional",
+                "_horizontal_cross_poles",
+                "kernel.tpcore_horizontal_cross_poles",
             ),
             (
                 "_horizontal_finalize_poles",
@@ -571,11 +571,24 @@ def _install_instrumentation(profiler: RunProfiler) -> None:
     )
     profiler.instrument_kernel_attributes(
         CudaVdiffExecutor,
-        (("_kernel", "kernel.vdiff"),),
+        (
+            ("_kernel", "kernel.vdiff"),
+            ("_kernel_noflux", "kernel.vdiff_noflux"),
+            ("_kernel_global", "kernel.vdiff_global"),
+            ("_kernel_global_noflux", "kernel.vdiff_global_noflux"),
+            ("_kernel_fixed_flux", "kernel.vdiff_fixed_flux"),
+            ("_kernel_fixed_noflux", "kernel.vdiff_fixed_noflux"),
+            ("_kernel_fixed_noflux_skip", "kernel.vdiff_fixed_noflux_skip"),
+            ("_kernel_flux_fallback", "kernel.vdiff_flux_fallback"),
+        ),
     )
     profiler.instrument_kernel_attributes(
         CudaConvectionExecutor,
-        (("_kernel", "kernel.convection"),),
+        (
+            ("_prep_kernel", "kernel.convection_prep"),
+            ("_kernel", "kernel.convection"),
+            ("_kernel_global", "kernel.convection_global"),
+        ),
     )
     profiler.instrument_kernel_attributes(
         CudaPlanPreparation,
