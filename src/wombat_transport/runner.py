@@ -119,7 +119,10 @@ def _run_tracer_simulation(
             "WOMBAT_TRANSPORT_EXECUTOR=blocks requires WOMBAT_NUMBA to be enabled"
         )
     block_width = (
-        _cuda_block_width(initial_state.tracer_count)
+        _cuda_block_width(
+            initial_state.tracer_count,
+            warp_size=_default_cuda_warp_size(),
+        )
         if execution_backend == "cuda"
         else _transport_block_width(parallel_strategy, initial_state.tracer_count)
     )
@@ -648,10 +651,19 @@ def _cuda_device() -> int:
     return device
 
 
-def _cuda_block_width(tracer_count: int) -> int:
+def _default_cuda_warp_size() -> int:
+    try:
+        from wombat_transport.cuda.runtime import is_hip_backend, require_cupy
+
+        return 64 if is_hip_backend(require_cupy()) else 32
+    except Exception:
+        return 32
+
+
+def _cuda_block_width(tracer_count: int, *, warp_size: int = 32) -> int:
     configured = os.environ.get("WOMBAT_TRANSPORT_BLOCK_WIDTH")
     if configured is None or not configured.strip():
-        return min(32, tracer_count)
+        return min(warp_size, tracer_count)
     return _transport_block_width("blocks", tracer_count)
 
 
