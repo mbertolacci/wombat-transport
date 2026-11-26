@@ -30,9 +30,12 @@ else:  # pragma: no cover - exercised in environments without numba.
 _advect_one_block_serial = tpcore_operator._advect_one_block_serial
 _advect_one_block_spatial = tpcore_operator._advect_one_block_spatial
 _apply_vdiff_block_serial = vdiff_operator._apply_vdiff_block_serial
-_apply_vdiff_block_spatial = vdiff_operator._apply_vdiff_block_spatial
+_apply_vdiff_convect_block_serial = vdiff_operator._apply_vdiff_convect_block_serial
+_apply_vdiff_convect_block_spatial = vdiff_operator._apply_vdiff_convect_block_spatial
 _convect_block_serial = convection_operator._convect_block_serial
-_convect_block_spatial = convection_operator._convect_block_spatial
+_prepare_convection_column_plan_kernel = (
+    convection_operator._prepare_convection_column_plan_kernel
+)
 
 
 @dataclass
@@ -59,6 +62,13 @@ class TransportWorkspace:
     convection_qb_num: np.ndarray
     convection_delq_work: np.ndarray
     convection_current_work: np.ndarray
+    conv_cloud_base: np.ndarray
+    conv_top_active: np.ndarray
+    conv_mixes: np.ndarray
+    conv_mass_below: np.ndarray
+    conv_cmfmc_base: np.ndarray
+    conv_inv_denom: np.ndarray
+    conv_inv_denom_qc: np.ndarray
     negative_counts: np.ndarray
 
 
@@ -95,6 +105,7 @@ def make_transport_workspace(
         *y_spatial[:4],
         *(np.empty((nblock, nlon, lane), dtype=np.float64) for _ in range(4)),
     )
+    vdiff_tile_lon = min(nlon, vdiff_operator._VDIFF_LON_TILE)
     return TransportWorkspace(
         tpcore=tpcore,
         tpcore_plan=make_tpcore_plan_workspace(nlev, nlat, nlon),
@@ -106,16 +117,23 @@ def make_transport_workspace(
         y=y,
         y_spatial=y_spatial,
         z=tpcore_kernels._make_fzppm_numba_workspace(workers, nlev, lane),
-        tracer_diffused=np.empty((workers, nlon, nlev, lane), dtype=np.float64),
-        before_mass=np.empty((workers, nlon, lane), dtype=np.float64),
-        after_mass=np.empty((workers, nlon, lane), dtype=np.float64),
-        qmx=np.empty((workers, nlon, nlev, lane), dtype=np.float64),
-        adjust=np.empty((workers, nlon, lane), dtype=np.bool_),
+        tracer_diffused=np.empty((workers, nlev, vdiff_tile_lon, lane), dtype=np.float64),
+        before_mass=np.empty((workers, vdiff_tile_lon, lane), dtype=np.float64),
+        after_mass=np.empty((workers, vdiff_tile_lon, lane), dtype=np.float64),
+        qmx=np.empty((workers, 1, vdiff_tile_lon, lane), dtype=np.float64),
+        adjust=np.empty((workers, vdiff_tile_lon, lane), dtype=np.bool_),
         convection_qc=np.empty((workers, stride), dtype=np.float64),
         convection_diag_empty=np.empty((0, 0, 0), dtype=np.float64),
         convection_qb_num=np.empty((workers, stride), dtype=np.float64),
         convection_delq_work=np.empty((workers, stride), dtype=np.float64),
         convection_current_work=np.empty((workers, stride), dtype=np.float64),
+        conv_cloud_base=np.empty((nlat, nlon), dtype=np.int32),
+        conv_top_active=np.empty((nlat, nlon), dtype=np.int32),
+        conv_mixes=np.empty((nlat, nlon), dtype=np.bool_),
+        conv_mass_below=np.empty((nlat, nlon), dtype=np.float64),
+        conv_cmfmc_base=np.empty((nlat, nlon), dtype=np.float64),
+        conv_inv_denom=np.empty((nlat, nlon), dtype=np.float64),
+        conv_inv_denom_qc=np.empty((nlat, nlon), dtype=np.float64),
         negative_counts=np.empty(nblock, dtype=np.int64),
     )
 
@@ -160,17 +178,34 @@ def apply_transport(
             stop = min(start + lane, ntracer)
             flux[block, :, :, : stop - start] = surface_flux_kg_m2_s[:, :, start:stop]
     has_flux = bool(np.any(flux != 0.0))
-    scalar_shape = (nlev, nlat * nlon)
-    scalar_inputs = tuple(
-        np.ascontiguousarray(value.reshape(scalar_shape))
-        for value in (cmfmc, dtrain, delp_hpa, delp_dry, bmass, dqrcu, reevapcn)
-    )
     configured_workers = configure_numba_threads(available=True)
     if workspace.workers != configured_workers:
         raise ValueError(
             f"transport workspace has {workspace.workers} workers but "
             f"WOMBAT_NUMBA_THREADS configured {configured_workers}"
         )
+    cmfmc_3d = np.ascontiguousarray(cmfmc)
+    dtrain_3d = np.ascontiguousarray(dtrain)
+    delp_dry_3d = np.ascontiguousarray(delp_dry)
+    bmass_3d = np.ascontiguousarray(bmass)
+    _prepare_convection_column_plan_kernel(
+        cmfmc_3d,
+        delp_hpa,
+        delp_dry_3d,
+        bmass_3d,
+        dqrcu,
+        reevapcn,
+        reconstruct_conv_precip_flux,
+        internal_dt_s,
+        workspace.conv_cloud_base,
+        workspace.conv_top_active,
+        workspace.conv_mixes,
+        workspace.conv_mass_below,
+        workspace.conv_cmfmc_base,
+        workspace.conv_inv_denom,
+        workspace.conv_inv_denom_qc,
+    )
+    conv_3d_inputs = (cmfmc_3d, dtrain_3d, delp_dry_3d, bmass_3d)
     if execution == "spatial":
         return _multi_block_transport_step_spatial(
             tpcore_plan,
@@ -178,8 +213,7 @@ def apply_transport(
             workspace,
             flux,
             has_flux,
-            scalar_inputs,
-            reconstruct_conv_precip_flux,
+            conv_3d_inputs,
             internal_steps,
             internal_dt_s,
             fill,
@@ -234,15 +268,18 @@ def apply_transport(
         workspace.after_mass,
         workspace.qmx,
         workspace.adjust,
-        *scalar_inputs,
-        reconstruct_conv_precip_flux,
+        *conv_3d_inputs,
+        workspace.conv_cloud_base,
+        workspace.conv_top_active,
+        workspace.conv_mixes,
+        workspace.conv_mass_below,
+        workspace.conv_cmfmc_base,
+        workspace.conv_inv_denom,
+        workspace.conv_inv_denom_qc,
         internal_steps,
         internal_dt_s,
         workspace.convection_qc,
-        workspace.convection_diag_empty,
         workspace.convection_qb_num,
-        workspace.convection_delq_work,
-        workspace.convection_current_work,
         workspace.negative_counts,
     )
     return int(np.sum(workspace.negative_counts))
@@ -254,8 +291,7 @@ def _multi_block_transport_step_spatial(
     workspace: TransportWorkspace,
     surface_flux: np.ndarray,
     has_flux: bool,
-    scalar_inputs: tuple[np.ndarray, ...],
-    reconstruct_conv_precip_flux: bool,
+    conv_3d_inputs: tuple[np.ndarray, ...],
     internal_steps: int,
     internal_dt_s: float,
     fill: bool,
@@ -271,8 +307,7 @@ def _multi_block_transport_step_spatial(
             workspace,
             surface_flux,
             has_flux,
-            scalar_inputs,
-            reconstruct_conv_precip_flux,
+            conv_3d_inputs,
             internal_steps,
             internal_dt_s,
             fill,
@@ -287,8 +322,7 @@ def _one_block_transport_step_spatial(
     workspace: TransportWorkspace,
     surface_flux: np.ndarray,
     has_flux: bool,
-    scalar_inputs: tuple[np.ndarray, ...],
-    reconstruct_conv_precip_flux: bool,
+    conv_3d_inputs: tuple[np.ndarray, ...],
     internal_steps: int,
     internal_dt_s: float,
     fill: bool,
@@ -326,7 +360,7 @@ def _one_block_transport_step_spatial(
         *workspace.z,
         False,
     )
-    negative_count = _apply_vdiff_block_spatial(
+    negative_count = _apply_vdiff_convect_block_spatial(
         dq1,
         q,
         vdiff_plan.cch,
@@ -351,20 +385,18 @@ def _one_block_transport_step_spatial(
         workspace.after_mass,
         workspace.qmx,
         workspace.adjust,
-    )
-    nlev, nlat, nlon, lane = q.shape
-    _convect_block_spatial(
-        q.reshape(nlev, nlat * nlon, lane),
-        workspace.convection_diag_empty,
-        *scalar_inputs,
-        vdiff_plan.area_m2.reshape(nlat * nlon),
-        reconstruct_conv_precip_flux,
+        *conv_3d_inputs,
+        workspace.conv_cloud_base,
+        workspace.conv_top_active,
+        workspace.conv_mixes,
+        workspace.conv_mass_below,
+        workspace.conv_cmfmc_base,
+        workspace.conv_inv_denom,
+        workspace.conv_inv_denom_qc,
         internal_steps,
         internal_dt_s,
         workspace.convection_qc,
         workspace.convection_qb_num,
-        workspace.convection_delq_work,
-        workspace.convection_current_work,
     )
     return int(negative_count)
 
@@ -429,6 +461,66 @@ if njit is not None:
             internal_steps, internal_dt_s, qc, qb_num, delq_work, current_work,
         )
         return negative_count
+
+    @njit(nogil=True, cache=True)
+    def _one_block_transport_step_fused_serial(
+        q,
+        dq1,
+        tpcore_plan,
+        tpcore_block_work,
+        tpcore_worker_work,
+        vdiff_plan,
+        surface_flux,
+        has_flux,
+        vdiff_worker_work,
+        conv_plan,
+        conv_work,
+    ):
+        (
+            delp1, delp2, pu, xmass, ymass, wz, normalized_vertical_courant,
+            cx, cy, geofac, geofac_pc,
+            ua, va, jn, js, area_1d, fill,
+        ) = tpcore_plan
+        qqu, qqv, south_flux, north_flux, south_dao2, north_dao2 = tpcore_block_work
+        (
+            dcx, fx, al_x, ar_x, a6_x, dc_x, qa_x,
+            dcy, al_y, ar_y, a6_y,
+            dpi_z, dc_z, al_z, ar_z, a6_z, dca_z, prev_flux_z,
+        ) = tpcore_worker_work
+        _advect_one_block_serial(
+            q, dq1, delp1, delp2, pu, xmass, ymass, wz,
+            normalized_vertical_courant, cx, cy,
+            geofac, geofac_pc, ua, va, jn, js, area_1d, fill, qqu, qqv,
+            dcx, fx, al_x, ar_x, a6_x, dc_x, qa_x,
+            dcy, al_y, ar_y, a6_y, south_flux, north_flux, south_dao2, north_dao2,
+            dpi_z, dc_z, al_z, ar_z, a6_z, dca_z, prev_flux_z,
+            False,
+        )
+        (
+            cch, zeh, termh, dry_mass, area_m2, cgs, kvh, potbar,
+            rpdel, rrho, tmp1, dt_s, start_level,
+        ) = vdiff_plan
+        tracer_diffused, before_mass, after_mass, qmx, adjust = vdiff_worker_work
+        (
+            cmfmc, dtrain, delp_dry, bmass,
+            conv_cloud_base, conv_top_active, conv_mixes,
+            conv_mass_below, conv_cmfmc_base,
+            conv_inv_denom, conv_inv_denom_qc,
+            internal_steps, internal_dt_s,
+        ) = conv_plan
+        qc, qb_num = conv_work
+        return _apply_vdiff_convect_block_serial(
+            dq1, q, cch, zeh, termh, dry_mass, area_m2, cgs, kvh, potbar,
+            rpdel, rrho, tmp1, dt_s, start_level, surface_flux, has_flux,
+            delp2, True,
+            tracer_diffused, before_mass, after_mass, qmx, adjust,
+            cmfmc, dtrain, delp_dry, bmass,
+            conv_cloud_base, conv_top_active, conv_mixes,
+            conv_mass_below, conv_cmfmc_base,
+            conv_inv_denom, conv_inv_denom_qc,
+            internal_steps, internal_dt_s,
+            qc, qb_num,
+        )
 
     def _multi_block_transport_step_impl(
         state_a,
@@ -496,19 +588,19 @@ if njit is not None:
         adjust,
         cmfmc,
         dtrain,
-        delp_hpa,
         delp_dry,
         bmass,
-        dqrcu,
-        reevapcn,
-        reconstruct_conv_precip_flux,
+        conv_cloud_base,
+        conv_top_active,
+        conv_mixes,
+        conv_mass_below,
+        conv_cmfmc_base,
+        conv_inv_denom,
+        conv_inv_denom_qc,
         internal_steps,
         internal_dt_s,
         convection_qc,
-        convection_diag_empty,
         convection_qb_num,
-        convection_delq_work,
-        convection_current_work,
         negative_counts,
     ):
         tpcore_plan = (
@@ -526,24 +618,23 @@ if njit is not None:
             rpdel, rrho, tmp1, dt_s, start_level,
         )
         vdiff_worker_work = (tracer_diffused, before_mass, after_mass, qmx, adjust)
-        convection_inputs = (
-            convection_diag_empty, cmfmc, dtrain, delp_hpa, delp_dry, bmass,
-            dqrcu, reevapcn, area_m2.reshape(area_m2.size),
-            reconstruct_conv_precip_flux, internal_steps, internal_dt_s,
+        conv_plan = (
+            cmfmc, dtrain, delp_dry, bmass,
+            conv_cloud_base, conv_top_active, conv_mixes,
+            conv_mass_below, conv_cmfmc_base,
+            conv_inv_denom, conv_inv_denom_qc,
+            internal_steps, internal_dt_s,
         )
-        convection_work = (
-            convection_qc, convection_qb_num, convection_delq_work,
-            convection_current_work,
-        )
+        conv_work = (convection_qc, convection_qb_num)
         for block in prange(state_a.shape[0]):
             tpcore_block_work = (
                 qqu[block], qqv[block], south_flux_y[block], north_flux_y[block],
                 south_dao2_y[block], north_dao2_y[block],
             )
-            negative_counts[block] = _one_block_transport_step_serial(
+            negative_counts[block] = _one_block_transport_step_fused_serial(
                 state_a[block], state_b[block], tpcore_plan, tpcore_block_work,
                 tpcore_worker_work, vdiff_plan, surface_flux[block], has_flux,
-                vdiff_worker_work, convection_inputs, convection_work,
+                vdiff_worker_work, conv_plan, conv_work,
             )
 
     # These dispatchers share one Python function, so Numba gives them the same

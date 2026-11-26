@@ -8,6 +8,7 @@ from functools import wraps
 
 import numpy as np
 
+from wombat_transport.transport.convection._operator import _convect_tile_in_place
 from wombat_transport.transport.numba_control import NoAliasCompiler
 from wombat_transport.transport.numba_control import synchronized_transport_numba
 from wombat_transport.transport.pbl import _kernels as nb
@@ -26,11 +27,362 @@ else:  # pragma: no cover - exercised in environments without numba.
 
 _G0_M_PER_S2 = nb.G0_M_PER_S2
 _RD_J_PER_KG_K = nb.RD_J_PER_KG_K
+_VDIFF_LON_TILE = 36
 _numba_vdiff_mode = nb._numba_vdiff_mode
 _numba_vdiff_enabled = nb._numba_vdiff_enabled
 _numba_vdiff_thread_count = nb._numba_vdiff_thread_count
 
 if njit is not None:
+    @njit(inline="always", nogil=True)
+    def _vdiff_tile_to_workspace(
+        tracer_in: np.ndarray,
+        lat: int,
+        lon0: int,
+        tlen: int,
+        cch: np.ndarray,
+        zeh: np.ndarray,
+        termh: np.ndarray,
+        dry_mass: np.ndarray,
+        area_m2: np.ndarray,
+        cgs: np.ndarray,
+        kvh: np.ndarray,
+        potbar: np.ndarray,
+        rpdel: np.ndarray,
+        rrho: np.ndarray,
+        tmp1: np.ndarray,
+        dt_s: float,
+        ztodtgor: float,
+        start_level: int,
+        surface_flux: np.ndarray,
+        has_flux: bool,
+        input_mass_pressure_hpa: np.ndarray,
+        input_needs_conversion: bool,
+        td: np.ndarray,
+        bm: np.ndarray,
+        am: np.ndarray,
+        fr: np.ndarray,
+        adj: np.ndarray,
+    ) -> int:
+        nlev = tracer_in.shape[0]
+        nlane = tracer_in.shape[3]
+        negative_count = 0
+        tile_has_flux = False
+        if has_flux:
+            for t in range(tlen):
+                lon = lon0 + t
+                for lane in range(nlane):
+                    if surface_flux[lat, lon, lane] != 0.0:
+                        tile_has_flux = True
+                        break
+                if tile_has_flux:
+                    break
+
+        if not tile_has_flux:
+            for t in range(tlen):
+                lon = lon0 + t
+                inv_input_mass = 1.0
+                if input_needs_conversion:
+                    inv_input_mass = 1.0 / input_mass_pressure_hpa[0, lat, lon]
+                mass0 = dry_mass[0, lat, lon]
+                termh0 = termh[0, lat, lon]
+                for lane in range(nlane):
+                    value = tracer_in[0, lat, lon, lane] * inv_input_mass
+                    if input_needs_conversion and value < 0.0:
+                        value = 1.0e-26
+                    bm[t, lane] = value * mass0
+                    td[0, t, lane] = value * termh0
+
+            for lev in range(1, nlev - 1):
+                for t in range(tlen):
+                    lon = lon0 + t
+                    cch_value = cch[lev, lat, lon]
+                    termh_value = termh[lev, lat, lon]
+                    mass = dry_mass[lev, lat, lon]
+                    inv_input_mass = 1.0
+                    if input_needs_conversion:
+                        inv_input_mass = (
+                            1.0 / input_mass_pressure_hpa[lev, lat, lon]
+                        )
+                    for lane in range(nlane):
+                        value = tracer_in[lev, lat, lon, lane] * inv_input_mass
+                        if input_needs_conversion and value < 0.0:
+                            value = 1.0e-26
+                        bm[t, lane] += value * mass
+                        td[lev, t, lane] = (
+                            value + cch_value * td[lev - 1, t, lane]
+                        ) * termh_value
+
+            for t in range(tlen):
+                lon = lon0 + t
+                cch_bot = cch[nlev - 1, lat, lon]
+                tmp1d = 1.0 / (
+                    1.0 + cch_bot * (1.0 - zeh[nlev - 2, lat, lon])
+                )
+                mass_bot = dry_mass[nlev - 1, lat, lon]
+                inv_input_mass = 1.0
+                if input_needs_conversion:
+                    inv_input_mass = (
+                        1.0 / input_mass_pressure_hpa[nlev - 1, lat, lon]
+                    )
+                for lane in range(nlane):
+                    value = (
+                        tracer_in[nlev - 1, lat, lon, lane] * inv_input_mass
+                    )
+                    if input_needs_conversion and value < 0.0:
+                        value = 1.0e-26
+                    bm[t, lane] += value * mass_bot
+                    td[nlev - 1, t, lane] = (
+                        value + cch_bot * td[nlev - 2, t, lane]
+                    ) * tmp1d
+        else:
+            any_adjust = False
+            for t in range(tlen):
+                lon = lon0 + t
+                rrho_val = rrho[lat, lon]
+                for lane in range(nlane):
+                    fr[t, lane] = surface_flux[lat, lon, lane] * rrho_val
+                    adj[t, lane] = False
+
+            if start_level == 0:
+                for t in range(tlen):
+                    lon = lon0 + t
+                    inv_input_mass = 1.0
+                    if input_needs_conversion:
+                        inv_input_mass = (
+                            1.0 / input_mass_pressure_hpa[0, lat, lon]
+                        )
+                    mass0 = dry_mass[0, lat, lon]
+                    termh0 = termh[0, lat, lon]
+                    scale = ztodtgor * rpdel[0, lat, lon]
+                    term_next = potbar[1, lat, lon] * kvh[1, lat, lon]
+                    term_now = potbar[0, lat, lon] * kvh[0, lat, lon]
+                    cgs_next = cgs[1, lat, lon]
+                    cgs_now = cgs[0, lat, lon]
+                    for lane in range(nlane):
+                        value = tracer_in[0, lat, lon, lane] * inv_input_mass
+                        if input_needs_conversion and value < 0.0:
+                            value = 1.0e-26
+                        bm[t, lane] = value * mass0
+                        flux_rrho = fr[t, lane]
+                        source = value + scale * (
+                            term_next * (flux_rrho * cgs_next)
+                            - term_now * (flux_rrho * cgs_now)
+                        )
+                        if source < 0.0:
+                            adj[t, lane] = True
+                            any_adjust = True
+                        td[0, t, lane] = source * termh0
+            else:
+                for t in range(tlen):
+                    lon = lon0 + t
+                    inv_input_mass = 1.0
+                    if input_needs_conversion:
+                        inv_input_mass = (
+                            1.0 / input_mass_pressure_hpa[0, lat, lon]
+                        )
+                    mass0 = dry_mass[0, lat, lon]
+                    termh0 = termh[0, lat, lon]
+                    for lane in range(nlane):
+                        value = tracer_in[0, lat, lon, lane] * inv_input_mass
+                        if input_needs_conversion and value < 0.0:
+                            value = 1.0e-26
+                        bm[t, lane] = value * mass0
+                        td[0, t, lane] = value * termh0
+
+            upper_stop = start_level if start_level < nlev - 1 else nlev - 1
+            for lev in range(1, upper_stop):
+                for t in range(tlen):
+                    lon = lon0 + t
+                    cch_value = cch[lev, lat, lon]
+                    termh_value = termh[lev, lat, lon]
+                    mass = dry_mass[lev, lat, lon]
+                    inv_input_mass = 1.0
+                    if input_needs_conversion:
+                        inv_input_mass = (
+                            1.0 / input_mass_pressure_hpa[lev, lat, lon]
+                        )
+                    for lane in range(nlane):
+                        value = tracer_in[lev, lat, lon, lane] * inv_input_mass
+                        if input_needs_conversion and value < 0.0:
+                            value = 1.0e-26
+                        bm[t, lane] += value * mass
+                        td[lev, t, lane] = (
+                            value + cch_value * td[lev - 1, t, lane]
+                        ) * termh_value
+
+            lower_start = start_level if start_level > 1 else 1
+            for lev in range(lower_start, nlev - 1):
+                for t in range(tlen):
+                    lon = lon0 + t
+                    cch_value = cch[lev, lat, lon]
+                    termh_value = termh[lev, lat, lon]
+                    mass = dry_mass[lev, lat, lon]
+                    inv_input_mass = 1.0
+                    if input_needs_conversion:
+                        inv_input_mass = (
+                            1.0 / input_mass_pressure_hpa[lev, lat, lon]
+                        )
+                    scale = ztodtgor * rpdel[lev, lat, lon]
+                    term_next = (
+                        potbar[lev + 1, lat, lon] * kvh[lev + 1, lat, lon]
+                    )
+                    term_now = potbar[lev, lat, lon] * kvh[lev, lat, lon]
+                    cgs_next = cgs[lev + 1, lat, lon]
+                    cgs_now = cgs[lev, lat, lon]
+                    for lane in range(nlane):
+                        value = tracer_in[lev, lat, lon, lane] * inv_input_mass
+                        if input_needs_conversion and value < 0.0:
+                            value = 1.0e-26
+                        bm[t, lane] += value * mass
+                        flux_rrho = fr[t, lane]
+                        source = value + scale * (
+                            term_next * (flux_rrho * cgs_next)
+                            - term_now * (flux_rrho * cgs_now)
+                        )
+                        if source < 0.0:
+                            adj[t, lane] = True
+                            any_adjust = True
+                        td[lev, t, lane] = (
+                            source + cch_value * td[lev - 1, t, lane]
+                        ) * termh_value
+
+            for t in range(tlen):
+                lon = lon0 + t
+                cch_bot = cch[nlev - 1, lat, lon]
+                tmp1d = 1.0 / (
+                    1.0 + cch_bot * (1.0 - zeh[nlev - 2, lat, lon])
+                )
+                mass_bot = dry_mass[nlev - 1, lat, lon]
+                tmp1_val = tmp1[lat, lon]
+                inv_input_mass = 1.0
+                if input_needs_conversion:
+                    inv_input_mass = (
+                        1.0 / input_mass_pressure_hpa[nlev - 1, lat, lon]
+                    )
+                if nlev - 1 >= start_level:
+                    scale = ztodtgor * rpdel[nlev - 1, lat, lon]
+                    term_next = potbar[nlev, lat, lon] * kvh[nlev, lat, lon]
+                    term_now = (
+                        potbar[nlev - 1, lat, lon] * kvh[nlev - 1, lat, lon]
+                    )
+                    cgs_next = cgs[nlev, lat, lon]
+                    cgs_now = cgs[nlev - 1, lat, lon]
+                    for lane in range(nlane):
+                        value = (
+                            tracer_in[nlev - 1, lat, lon, lane]
+                            * inv_input_mass
+                        )
+                        if input_needs_conversion and value < 0.0:
+                            value = 1.0e-26
+                        bm[t, lane] += value * mass_bot
+                        flux_rrho = fr[t, lane]
+                        source = value + scale * (
+                            term_next * (flux_rrho * cgs_next)
+                            - term_now * (flux_rrho * cgs_now)
+                        )
+                        if source < 0.0:
+                            adj[t, lane] = True
+                            any_adjust = True
+                        td[nlev - 1, t, lane] = (
+                            source
+                            + surface_flux[lat, lon, lane] * tmp1_val
+                            + cch_bot * td[nlev - 2, t, lane]
+                        ) * tmp1d
+                else:
+                    for lane in range(nlane):
+                        value = (
+                            tracer_in[nlev - 1, lat, lon, lane]
+                            * inv_input_mass
+                        )
+                        if input_needs_conversion and value < 0.0:
+                            value = 1.0e-26
+                        bm[t, lane] += value * mass_bot
+                        td[nlev - 1, t, lane] = (
+                            value
+                            + surface_flux[lat, lon, lane] * tmp1_val
+                            + cch_bot * td[nlev - 2, t, lane]
+                        ) * tmp1d
+
+            if any_adjust:
+                for t in range(tlen):
+                    lon = lon0 + t
+                    cch_bot = cch[nlev - 1, lat, lon]
+                    tmp1d = 1.0 / (
+                        1.0 + cch_bot * (1.0 - zeh[nlev - 2, lat, lon])
+                    )
+                    tmp1_val = tmp1[lat, lon]
+                    for lane in range(nlane):
+                        if not adj[t, lane]:
+                            continue
+                        s0 = start_level
+                        if s0 == 0:
+                            value = tracer_in[0, lat, lon, lane]
+                            if input_needs_conversion:
+                                value *= (
+                                    1.0 / input_mass_pressure_hpa[0, lat, lon]
+                                )
+                                if value < 0.0:
+                                    value = 1.0e-26
+                            td[0, t, lane] = value * termh[0, lat, lon]
+                            s0 = 1
+                        for lev in range(s0, nlev - 1):
+                            value = tracer_in[lev, lat, lon, lane]
+                            if input_needs_conversion:
+                                value *= (
+                                    1.0
+                                    / input_mass_pressure_hpa[lev, lat, lon]
+                                )
+                                if value < 0.0:
+                                    value = 1.0e-26
+                            td[lev, t, lane] = (
+                                value + cch[lev, lat, lon] * td[lev - 1, t, lane]
+                            ) * termh[lev, lat, lon]
+                        value = tracer_in[nlev - 1, lat, lon, lane]
+                        if input_needs_conversion:
+                            value *= (
+                                1.0
+                                / input_mass_pressure_hpa[nlev - 1, lat, lon]
+                            )
+                            if value < 0.0:
+                                value = 1.0e-26
+                        td[nlev - 1, t, lane] = (
+                            value
+                            + surface_flux[lat, lon, lane] * tmp1_val
+                            + cch_bot * td[nlev - 2, t, lane]
+                        ) * tmp1d
+
+        for lev in range(nlev - 2, -1, -1):
+            for t in range(tlen):
+                zeh_value = zeh[lev, lat, lon0 + t]
+                for lane in range(nlane):
+                    td[lev, t, lane] += zeh_value * td[lev + 1, t, lane]
+
+        for t in range(tlen):
+            for lane in range(nlane):
+                am[t, lane] = 0.0
+        for lev in range(nlev):
+            for t in range(tlen):
+                mass = dry_mass[lev, lat, lon0 + t]
+                for lane in range(nlane):
+                    value = td[lev, t, lane]
+                    if value < 0.0:
+                        negative_count += 1
+                        value = 0.0
+                        td[lev, t, lane] = 0.0
+                    am[t, lane] += value * mass
+
+        for t in range(tlen):
+            lon = lon0 + t
+            area_val = area_m2[lat, lon]
+            for lane in range(nlane):
+                ratio = 1.0
+                if tile_has_flux:
+                    bm[t, lane] += surface_flux[lat, lon, lane] * area_val * dt_s
+                if abs(bm[t, lane]) > 0.0 and abs(am[t, lane]) > 0.0:
+                    ratio = bm[t, lane] / am[t, lane]
+                bm[t, lane] = ratio
+        return negative_count
+
     def _apply_vdiff_block_impl(
         tracer_in: np.ndarray,
         tracer_out: np.ndarray,
@@ -74,137 +426,153 @@ if njit is not None:
                             north = 1.0e-26
                         tracer_in[lev, 1, lon, lane] = south
                         tracer_in[lev, nlat - 2, lon, lane] = north
+        tile_lon = tracer_diffused_workspace.shape[2]
         for lat in prange(nlat):
             input_needs_conversion = (
                 input_is_pressure_mass and lat != 1 and lat != nlat - 2
             )
             thread = get_thread_id()
-            tracer_diffused = tracer_diffused_workspace[thread]
-            before_mass = before_mass_workspace[thread]
-            after_mass = after_mass_workspace[thread]
-            qmx = qmx_workspace[thread]
-            adjust = adjust_workspace[thread]
-            if has_flux:
-                for lon in range(nlon):
-                    for lane in range(nlane):
-                        adjust[lon, lane] = False
-                    for lev in range(nlev):
-                        inv_input_mass = 1.0
-                        if input_needs_conversion:
-                            inv_input_mass = 1.0 / input_mass_pressure_hpa[lev, lat, lon]
+            td = tracer_diffused_workspace[thread]
+            bm = before_mass_workspace[thread]
+            am = after_mass_workspace[thread]
+            fr = qmx_workspace[thread, 0]
+            adj = adjust_workspace[thread]
+            for lon0 in range(0, nlon, tile_lon):
+                tlen = nlon - lon0
+                if tlen > tile_lon:
+                    tlen = tile_lon
+                negative_count += _vdiff_tile_to_workspace(
+                    tracer_in, lat, lon0, tlen,
+                    cch, zeh, termh, dry_mass, area_m2,
+                    cgs, kvh, potbar, rpdel, rrho, tmp1,
+                    dt_s, ztodtgor, start_level, surface_flux, has_flux,
+                    input_mass_pressure_hpa, input_needs_conversion,
+                    td, bm, am, fr, adj,
+                )
+                for lev in range(nlev):
+                    for t in range(tlen):
+                        lon = lon0 + t
                         for lane in range(nlane):
-                            value = tracer_in[lev, lat, lon, lane] * inv_input_mass
-                            if input_needs_conversion and value < 0.0:
-                                value = 1.0e-26
-                            qmx[lon, lev, lane] = value
-                for lev in range(start_level, nlev):
-                    for lon in range(nlon):
-                        scale = ztodtgor * rpdel[lev, lat, lon]
-                        term_next = potbar[lev + 1, lat, lon] * kvh[lev + 1, lat, lon]
-                        term_now = potbar[lev, lat, lon] * kvh[lev, lat, lon]
-                        inv_input_mass = 1.0
-                        if input_needs_conversion:
-                            inv_input_mass = 1.0 / input_mass_pressure_hpa[lev, lat, lon]
-                        for lane in range(nlane):
-                            flux_rrho = surface_flux[lat, lon, lane] * rrho[lat, lon]
-                            cgq_next = flux_rrho * cgs[lev + 1, lat, lon]
-                            cgq_now = flux_rrho * cgs[lev, lat, lon]
-                            input_value = tracer_in[lev, lat, lon, lane] * inv_input_mass
-                            if input_needs_conversion and input_value < 0.0:
-                                input_value = 1.0e-26
-                            value = input_value + scale * (
-                                term_next * cgq_next - term_now * cgq_now
+                            tracer_out[lev, lat, lon, lane] = (
+                                td[lev, t, lane] * bm[t, lane]
                             )
-                            qmx[lon, lev, lane] = value
-                            if value < 0.0:
-                                adjust[lon, lane] = True
-                for lon in range(nlon):
-                    for lane in range(nlane):
-                        if adjust[lon, lane]:
-                            for lev in range(start_level, nlev):
-                                value = tracer_in[lev, lat, lon, lane]
-                                if input_needs_conversion:
-                                    value *= (
-                                        1.0 / input_mass_pressure_hpa[lev, lat, lon]
-                                    )
-                                    if value < 0.0:
-                                        value = 1.0e-26
-                                qmx[lon, lev, lane] = value
-            for lon in range(nlon):
-                inv_input_mass = 1.0
-                if input_needs_conversion:
-                    inv_input_mass = 1.0 / input_mass_pressure_hpa[0, lat, lon]
-                for lane in range(nlane):
-                    value = tracer_in[0, lat, lon, lane] * inv_input_mass
-                    if input_needs_conversion and value < 0.0:
-                        value = 1.0e-26
-                    before_mass[lon, lane] = value * dry_mass[0, lat, lon]
-                    source = qmx[lon, 0, lane] if has_flux else value
-                    tracer_diffused[lon, 0, lane] = source * termh[0, lat, lon]
-            for lev in range(1, nlev - 1):
-                for lon in range(nlon):
-                    cch_value = cch[lev, lat, lon]
-                    termh_value = termh[lev, lat, lon]
-                    mass = dry_mass[lev, lat, lon]
-                    inv_input_mass = 1.0
-                    if input_needs_conversion:
-                        inv_input_mass = 1.0 / input_mass_pressure_hpa[lev, lat, lon]
-                    for lane in range(nlane):
-                        value = tracer_in[lev, lat, lon, lane] * inv_input_mass
-                        if input_needs_conversion and value < 0.0:
-                            value = 1.0e-26
-                        before_mass[lon, lane] += value * mass
-                        source = qmx[lon, lev, lane] if has_flux else value
-                        tracer_diffused[lon, lev, lane] = (
-                            source + cch_value * tracer_diffused[lon, lev - 1, lane]
-                        ) * termh_value
-            for lon in range(nlon):
-                tmp1d = 1.0 / (1.0 + cch[nlev - 1, lat, lon] * (1.0 - zeh[nlev - 2, lat, lon]))
-                mass = dry_mass[nlev - 1, lat, lon]
-                inv_input_mass = 1.0
-                if input_needs_conversion:
-                    inv_input_mass = (
-                        1.0 / input_mass_pressure_hpa[nlev - 1, lat, lon]
-                    )
-                for lane in range(nlane):
-                    value = tracer_in[nlev - 1, lat, lon, lane] * inv_input_mass
-                    if input_needs_conversion and value < 0.0:
-                        value = 1.0e-26
-                    before_mass[lon, lane] += value * mass
-                    source = qmx[lon, nlev - 1, lane] if has_flux else value
-                    tracer_diffused[lon, nlev - 1, lane] = (
-                        source
-                        + (surface_flux[lat, lon, lane] * tmp1[lat, lon] if has_flux else 0.0)
-                        + cch[nlev - 1, lat, lon] * tracer_diffused[lon, nlev - 2, lane]
-                    ) * tmp1d
-            for lev in range(nlev - 2, -1, -1):
-                for lon in range(nlon):
-                    zeh_value = zeh[lev, lat, lon]
-                    for lane in range(nlane):
-                        tracer_diffused[lon, lev, lane] += zeh_value * tracer_diffused[lon, lev + 1, lane]
+        return negative_count
 
-            for lon in range(nlon):
-                for lane in range(nlane):
-                    after_mass[lon, lane] = 0.0
-                for lev in range(nlev):
-                    mass = dry_mass[lev, lat, lon]
+    def _apply_vdiff_convect_block_impl(
+        tracer_in: np.ndarray,
+        tracer_out: np.ndarray,
+        cch: np.ndarray,
+        zeh: np.ndarray,
+        termh: np.ndarray,
+        dry_mass: np.ndarray,
+        area_m2: np.ndarray,
+        cgs: np.ndarray,
+        kvh: np.ndarray,
+        potbar: np.ndarray,
+        rpdel: np.ndarray,
+        rrho: np.ndarray,
+        tmp1: np.ndarray,
+        dt_s: float,
+        start_level: int,
+        surface_flux: np.ndarray,
+        has_flux: bool,
+        input_mass_pressure_hpa: np.ndarray,
+        input_is_pressure_mass: bool,
+        tracer_diffused_workspace: np.ndarray,
+        before_mass_workspace: np.ndarray,
+        after_mass_workspace: np.ndarray,
+        qmx_workspace: np.ndarray,
+        adjust_workspace: np.ndarray,
+        cmfmc: np.ndarray,
+        dtrain: np.ndarray,
+        delp_dry: np.ndarray,
+        bmass: np.ndarray,
+        conv_cloud_base: np.ndarray,
+        conv_top_active: np.ndarray,
+        conv_mixes: np.ndarray,
+        conv_mass_below: np.ndarray,
+        conv_cmfmc_base: np.ndarray,
+        conv_inv_denom: np.ndarray,
+        conv_inv_denom_qc: np.ndarray,
+        conv_internal_steps: int,
+        conv_internal_dt_s: float,
+        conv_qc_workspace: np.ndarray,
+        conv_qb_num_workspace: np.ndarray,
+    ) -> int:
+        nlev, nlat, nlon, nlane = tracer_in.shape
+        negative_count = 0
+        ztodtgor = dt_s * _G0_M_PER_S2 / _RD_J_PER_KG_K
+        if input_is_pressure_mass:
+            for lev in range(nlev):
+                for lon in range(nlon):
+                    south_inv = 1.0 / input_mass_pressure_hpa[lev, 0, lon]
+                    north_inv = 1.0 / input_mass_pressure_hpa[lev, nlat - 1, lon]
                     for lane in range(nlane):
-                        value = tracer_diffused[lon, lev, lane]
-                        if value < 0.0:
-                            negative_count += 1
-                            value = 0.0
-                            tracer_diffused[lon, lev, lane] = 0.0
-                        after_mass[lon, lane] += value * mass
-                for lane in range(nlane):
-                    ratio = 1.0
-                    if has_flux:
-                        before_mass[lon, lane] += surface_flux[lat, lon, lane] * area_m2[lat, lon] * dt_s
-                    if abs(before_mass[lon, lane]) > 0.0 and abs(after_mass[lon, lane]) > 0.0:
-                        ratio = before_mass[lon, lane] / after_mass[lon, lane]
-                    before_mass[lon, lane] = ratio
-                for lev in range(nlev):
-                    for lane in range(nlane):
-                        tracer_out[lev, lat, lon, lane] = tracer_diffused[lon, lev, lane] * before_mass[lon, lane]
+                        south = tracer_in[lev, 0, lon, lane] * south_inv
+                        north = tracer_in[lev, nlat - 1, lon, lane] * north_inv
+                        if south < 0.0:
+                            south = 1.0e-26
+                        if north < 0.0:
+                            north = 1.0e-26
+                        tracer_in[lev, 1, lon, lane] = south
+                        tracer_in[lev, nlat - 2, lon, lane] = north
+        tile_lon = tracer_diffused_workspace.shape[2]
+        for lat in prange(nlat):
+            input_needs_conversion = (
+                input_is_pressure_mass and lat != 1 and lat != nlat - 2
+            )
+            thread = get_thread_id()
+            td = tracer_diffused_workspace[thread]
+            bm = before_mass_workspace[thread]
+            am = after_mass_workspace[thread]
+            fr = qmx_workspace[thread, 0]
+            adj = adjust_workspace[thread]
+            qc = conv_qc_workspace[thread]
+            qb_num = conv_qb_num_workspace[thread]
+            for lon0 in range(0, nlon, tile_lon):
+                tlen = nlon - lon0
+                if tlen > tile_lon:
+                    tlen = tile_lon
+                negative_count += _vdiff_tile_to_workspace(
+                    tracer_in, lat, lon0, tlen,
+                    cch, zeh, termh, dry_mass, area_m2,
+                    cgs, kvh, potbar, rpdel, rrho, tmp1,
+                    dt_s, ztodtgor, start_level, surface_flux, has_flux,
+                    input_mass_pressure_hpa, input_needs_conversion,
+                    td, bm, am, fr, adj,
+                )
+                tile_has_conv = False
+                for t in range(tlen):
+                    if conv_top_active[lat, lon0 + t] >= 0:
+                        tile_has_conv = True
+                        break
+                if tile_has_conv:
+                    for lev in range(nlev):
+                        for t in range(tlen):
+                            for lane in range(nlane):
+                                td[lev, t, lane] *= bm[t, lane]
+                    _convect_tile_in_place(
+                        td, lat, lon0, tlen,
+                        cmfmc, dtrain, delp_dry, bmass,
+                        conv_cloud_base, conv_top_active, conv_mixes,
+                        conv_mass_below, conv_cmfmc_base,
+                        conv_inv_denom, conv_inv_denom_qc,
+                        conv_internal_steps, conv_internal_dt_s,
+                        qc, qb_num,
+                    )
+                    for lev in range(nlev):
+                        for t in range(tlen):
+                            lon = lon0 + t
+                            for lane in range(nlane):
+                                tracer_out[lev, lat, lon, lane] = td[lev, t, lane]
+                else:
+                    for lev in range(nlev):
+                        for t in range(tlen):
+                            lon = lon0 + t
+                            for lane in range(nlane):
+                                tracer_out[lev, lat, lon, lane] = (
+                                    td[lev, t, lane] * bm[t, lane]
+                                )
         return negative_count
 
     _apply_vdiff_block_serial = njit(nogil=True, pipeline_class=NoAliasCompiler)(
@@ -218,10 +586,25 @@ if njit is not None:
     )(
         _apply_vdiff_block_impl
     )
+    _apply_vdiff_convect_block_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(
+        _apply_vdiff_convect_block_impl
+    )
+    _apply_vdiff_convect_block_spatial = njit(
+        parallel=True,
+        nogil=True,
+        cache=True,
+        pipeline_class=NoAliasCompiler,
+    )(
+        _apply_vdiff_convect_block_impl
+    )
 
 else:
     _apply_vdiff_block_serial = None
     _apply_vdiff_block_spatial = None
+    _apply_vdiff_convect_block_serial = None
+    _apply_vdiff_convect_block_spatial = None
 
 
 @dataclass
@@ -247,15 +630,16 @@ def _get_vdiff_one_block_workspace(
     existing = getattr(_VDIFF_ONE_BLOCK_WORKSPACES, "workspace", None)
     if existing is not None and existing.shape == shape:
         return existing
+    tile_lon = min(nlon, _VDIFF_LON_TILE)
     workspace = _VdiffOneBlockWorkspace(
         shape=shape,
         plan=make_vdiff_plan_workspace(nlev, nlat, nlon, diagnostics=True),
         tracer_out=np.empty((nlev, nlat, nlon, ntracer), dtype=np.float64),
-        tracer_diffused=np.empty((workers, nlon, nlev, ntracer), dtype=np.float64),
-        before_mass=np.empty((workers, nlon, ntracer), dtype=np.float64),
-        after_mass=np.empty((workers, nlon, ntracer), dtype=np.float64),
-        qmx=np.empty((workers, nlon, nlev, ntracer), dtype=np.float64),
-        adjust=np.empty((workers, nlon, ntracer), dtype=np.bool_),
+        tracer_diffused=np.empty((workers, nlev, tile_lon, ntracer), dtype=np.float64),
+        before_mass=np.empty((workers, tile_lon, ntracer), dtype=np.float64),
+        after_mass=np.empty((workers, tile_lon, ntracer), dtype=np.float64),
+        qmx=np.empty((workers, 1, tile_lon, ntracer), dtype=np.float64),
+        adjust=np.empty((workers, tile_lon, ntracer), dtype=np.bool_),
         input_converted=np.empty((nlev, nlat, nlon, ntracer), dtype=np.float64),
     )
     _VDIFF_ONE_BLOCK_WORKSPACES.workspace = workspace

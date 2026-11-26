@@ -7,6 +7,7 @@ from functools import wraps
 
 import numpy as np
 
+from wombat_transport.transport.numba_control import NoAliasCompiler
 from wombat_transport.transport.tpcore import _kernels as nb
 from wombat_transport.transport.tpcore import _reference
 
@@ -143,17 +144,33 @@ if njit is not None:
     # Recompile the existing leaf implementations without their internal
     # parallel regions.  This keeps arithmetic identical while assigning
     # concurrency exclusively to independent tracer blocks.
-    _average_const_poles_serial = njit(nogil=True)(nb._average_const_poles_batch_numba_kernel.py_func)
-    _init_dq_mass_serial = njit(nogil=True)(nb._init_dq_mass_numba_kernel.py_func)
-    _calc_cross_terms_serial = njit(nogil=True)(nb._calc_advec_cross_terms_batch_numba_kernel.py_func)
-    _xadv_dao2_apply_serial = njit(nogil=True)(nb._xadv_dao2_apply_batch_numba_kernel.py_func)
-    _yadv_dao2_apply_serial = njit(nogil=True)(nb._yadv_dao2_apply_batch_numba_kernel.py_func)
-    _xtp_serial = njit(nogil=True)(nb._xtp_batch_numba_kernel.py_func)
-    _ytp_serial = njit(nogil=True)(nb._ytp_batch_numba_kernel.py_func)
-    _fzppm_serial = njit(nogil=True, fastmath={"contract"})(nb._fzppm_batch_numba_kernel.py_func)
+    _average_const_poles_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._average_const_poles_batch_numba_kernel.py_func)
+    _init_dq_mass_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._init_dq_mass_numba_kernel.py_func)
+    _calc_cross_terms_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._calc_advec_cross_terms_batch_numba_kernel.py_func)
+    _xadv_dao2_apply_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._xadv_dao2_apply_batch_numba_kernel.py_func)
+    _yadv_dao2_apply_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._yadv_dao2_apply_batch_numba_kernel.py_func)
+    _xtp_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._xtp_batch_numba_kernel.py_func)
+    _ytp_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._ytp_batch_numba_kernel.py_func)
+    _fzppm_serial = njit(
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
+    )(nb._fzppm_batch_numba_kernel.py_func)
     _advect_one_block_spatial = nb._advect_tracers_fused_numba_kernel
 
-    @njit(nogil=True)
+    @njit(nogil=True, pipeline_class=NoAliasCompiler)
     def _qck_finalize_columns_serial(
         dq1: np.ndarray,
         delp2: np.ndarray,

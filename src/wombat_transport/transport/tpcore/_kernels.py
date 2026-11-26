@@ -363,7 +363,7 @@ if njit is not None:
             js[level] = js_value
             jn[level] = jn_value
 
-    @njit(cache=True, parallel=True, nogil=True)
+    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
     def _average_const_poles_batch_numba_kernel(q: np.ndarray, delp1: np.ndarray, area_1d: np.ndarray) -> None:
         nlat = q.shape[0]
         nlon = q.shape[1]
@@ -401,7 +401,7 @@ if njit is not None:
                     q[j, i, tracer] = north
 
 
-    @njit(cache=True, parallel=True, nogil=True)
+    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
     def _init_dq_mass_numba_kernel(q: np.ndarray, dq1: np.ndarray, delp1: np.ndarray) -> None:
         nlat = q.shape[0]
         nlon = q.shape[1]
@@ -505,7 +505,7 @@ if njit is not None:
                     dq1[nlev - 1, j, i, tracer] = 0.0
 
 
-    @njit(cache=True, parallel=True, nogil=True)
+    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
     def _finalize_tpcore_output_numba_kernel(dq1: np.ndarray, delp2: np.ndarray) -> None:
         nlev = dq1.shape[0]
         nlat = dq1.shape[1]
@@ -646,7 +646,7 @@ if njit is not None:
             _finalize_tpcore_output_numba_kernel(dq1, delp2)
 
 
-    @njit(cache=True, parallel=True, nogil=True)
+    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
     def _calc_advec_cross_terms_batch_numba_kernel(
         q: np.ndarray,
         ua: np.ndarray,
@@ -870,7 +870,7 @@ if njit is not None:
                 ady[nlat - 1, i, tracer] = north
 
 
-    @njit(cache=True, parallel=True, nogil=True)
+    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
     def _xadv_dao2_apply_batch_numba_kernel(
         q: np.ndarray,
         qqv: np.ndarray,
@@ -902,7 +902,7 @@ if njit is not None:
                     q[j, i, tracer] += ru * (a1 * ru + b1) + c1
 
 
-    @njit(cache=True, parallel=True, nogil=True)
+    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
     def _yadv_dao2_apply_batch_numba_kernel(
         q: np.ndarray,
         qqu: np.ndarray,

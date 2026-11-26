@@ -1968,10 +1968,10 @@ def test_compiled_transport_policies_match_direct_kernels(monkeypatch, surface_f
         bool(surface_flux_value),
         setup.delp2_hpa,
         False,
-        np.empty((1, nlon, nlev, ntracer)),
+        np.empty((1, nlev, nlon, ntracer)),
         np.empty((1, nlon, ntracer)),
         np.empty((1, nlon, ntracer)),
-        np.empty((1, nlon, nlev, ntracer)),
+        np.empty((1, 1, nlon, ntracer)),
         np.empty((1, nlon, ntracer), dtype=np.bool_),
     )
     stride = max(ntracer, 16)
