@@ -78,12 +78,19 @@ WOMBAT_CUDA_DTYPE=float64 \
 ```
 
 `WOMBAT_CUDA_DTYPE` accepts `float32` or `float64`, and
-`WOMBAT_CUDA_DEVICE` selects the device index. The CUDA path does not require
-Numba: it uploads each forcing chunk once, interpolates the current timestep
-and prepares the transport operators on the GPU. Tracer state, static transport
-terms, reusable plan storage, HISTORY sums, and ObsOperator sampling remain on
-the GPU. NetCDF inputs, scheduling, emissions evaluation, and writes remain
-host-side.
+`WOMBAT_CUDA_DEVICE` selects the device index. The GPU path also supports AMD
+ROCm/HIP GPUs (tested on Instinct MI210 / `gfx90a`) without requiring CuPy: it
+uses a thin `ctypes` wrapper over the host `libamdhip64` and `libhiprtc`
+libraries. `WOMBAT_GPU_RUNTIME` accepts `auto` (default: try CuPy, fall back to
+HIP), `cupy`, or `hip`. When `WOMBAT_TRANSPORT_BLOCK_WIDTH` is not set, the GPU
+runner defaults to `min(64, n_tracers)` on wave64 HIP GPUs and
+`min(32, n_tracers)` on CUDA GPUs.
+
+The GPU path does not require Numba: it uploads each forcing chunk once,
+interpolates the current timestep and prepares the transport operators on the
+GPU. Tracer state, static transport terms, reusable plan storage, HISTORY sums,
+and ObsOperator sampling remain on the GPU. NetCDF inputs, scheduling,
+emissions evaluation, and writes remain host-side.
 
 Real runs also require MERRA-2 meteorology and a compatible restart/grid
 template. See the [external-data guide](https://mbertolacci.github.io/wombat-transport/getting-started/external-data/).
