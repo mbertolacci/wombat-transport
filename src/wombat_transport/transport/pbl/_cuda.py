@@ -48,15 +48,52 @@ class CudaVdiffExecutor:
             cuda_type = "double"
         else:
             raise ValueError("CUDA VDIFF supports only float32 and float64")
-        expression = f"apply_vdiff<{cuda_type}>"
+        smem_flux = f"apply_vdiff<{cuda_type}, true, true>"
+        smem_noflux = f"apply_vdiff<{cuda_type}, true, false>"
+        global_flux = f"apply_vdiff<{cuda_type}, false, true>"
+        global_noflux = f"apply_vdiff<{cuda_type}, false, false>"
+        is_hip = runtime.device_info.backend == "hip"
+        noflux_reg = 32 if is_hip else 47
+        noflux_smem = 47 - noflux_reg
+        flux_reg = 20 if is_hip else 22
+        flux_smem = 47 - flux_reg
+        fixed_noflux = (
+            f"apply_vdiff_fixed_noflux<{cuda_type}, {noflux_reg}, {noflux_smem}, false>"
+        )
+        fixed_noflux_skip = (
+            f"apply_vdiff_fixed_noflux<{cuda_type}, {noflux_reg}, {noflux_smem}, true>"
+        )
+        fixed_flux = (
+            f"apply_vdiff_fixed_flux_only<{cuda_type}, {flux_reg}, {flux_smem}>"
+        )
+        flux_fallback = (
+            f"apply_vdiff_global_flux_fallback<{cuda_type}, {flux_reg}>"
+        )
         module = load_raw_module(
             "vdiff.cu",
-            name_expressions=(expression,),
+            name_expressions=(
+                smem_flux,
+                smem_noflux,
+                global_flux,
+                global_noflux,
+                fixed_noflux,
+                fixed_noflux_skip,
+                fixed_flux,
+                flux_fallback,
+            ),
         )
         self._runtime = runtime
         self._dtype = resolved_dtype
-        self._kernel = module.get_function(expression)
-        self._qmx: Any | None = None
+        self._kernel = module.get_function(smem_flux)
+        self._kernel_noflux = module.get_function(smem_noflux)
+        self._kernel_global = module.get_function(global_flux)
+        self._kernel_global_noflux = module.get_function(global_noflux)
+        self._kernel_fixed_noflux = module.get_function(fixed_noflux)
+        self._kernel_fixed_noflux_skip = module.get_function(fixed_noflux_skip)
+        self._kernel_fixed_flux = module.get_function(fixed_flux)
+        self._kernel_flux_fallback = module.get_function(flux_fallback)
+        self._fixed_noflux_smem_levs = noflux_smem
+        self._fixed_flux_smem_levs = flux_smem
         self._negative_count = runtime.zeros((), dtype=np.int32)
 
     @property
@@ -105,7 +142,8 @@ class CudaVdiffExecutor:
         if nlev < 2:
             raise ValueError("CUDA VDIFF requires at least two vertical levels")
         output = self._resolve_output(tracer_conc, output)
-        qmx = self._resolve_workspace(tracer_conc, workspace)
+        if workspace is not None:
+            self._validate_workspace(tracer_conc, workspace)
         self._negative_count.fill(0)
         self._launch(
             tracer_conc,
@@ -115,7 +153,6 @@ class CudaVdiffExecutor:
             has_flux=has_flux,
             shape=(1, nlev, nlat, nlon, nlane),
             tracer_count=nlane,
-            qmx=qmx,
         )
         return CudaVdiffResult(
             tracer_conc=output,
@@ -159,7 +196,8 @@ class CudaVdiffExecutor:
         if not tracer_blocks.flags.c_contiguous:
             raise ValueError("CUDA VDIFF tracer blocks must be C-contiguous")
         output = self._resolve_output(tracer_blocks, output)
-        qmx = self._resolve_workspace(tracer_blocks, workspace)
+        if workspace is not None:
+            self._validate_workspace(tracer_blocks, workspace)
         self._negative_count.fill(0)
         if active_tracers != capacity:
             output.fill(0)
@@ -171,7 +209,6 @@ class CudaVdiffExecutor:
             has_flux=has_flux,
             shape=(nblock, nlev, nlat, nlon, nlane),
             tracer_count=active_tracers,
-            qmx=qmx,
         )
         return CudaVdiffResult(
             tracer_conc=output,
@@ -189,15 +226,145 @@ class CudaVdiffExecutor:
         has_flux: bool,
         shape: tuple[int, int, int, int, int],
         tracer_count: int,
-        qmx: Any,
     ) -> None:
-        _nblock, nlev, nlat, nlon, nlane = shape
-        work_size = nlat * nlon * tracer_count
-        threads = 128
-        blocks = (work_size + threads - 1) // threads
+        nblock, nlev, nlat, nlon, nlane = shape
+        work_size = nlat * nlon * nlane
+        itemsize = int(self._dtype.itemsize)
+        is_hip = self._runtime.device_info.backend == "hip"
         scalar_type = self._dtype.type
-        self._kernel(
-            (blocks,),
+        if nlev == 47:
+            noflux_threads = 256 if is_hip else 128
+            noflux_smem = noflux_threads * self._fixed_noflux_smem_levs * itemsize
+            noflux_blocks = (work_size + noflux_threads - 1) // noflux_threads
+            if not has_flux:
+                self._kernel_fixed_noflux(
+                    (noflux_blocks, nblock),
+                    (noflux_threads,),
+                    (
+                        tracer,
+                        output,
+                        plan.cch,
+                        plan.zeh,
+                        plan.termh,
+                        plan.dry_mass,
+                        plan.dry_mass,
+                        surface_flux,
+                        self._negative_count,
+                        np.int32(tracer_count),
+                        np.int32(nlat),
+                        np.int32(nlon),
+                        np.int32(nlane),
+                    ),
+                    shared_mem=noflux_smem,
+                )
+                return
+
+            # Two-pass split: zero-flux columns run the fast no-flux kernel,
+            # nonzero-flux columns run the fallback-free flux-only kernel.
+            self._kernel_fixed_noflux_skip(
+                (noflux_blocks, nblock),
+                (noflux_threads,),
+                (
+                    tracer,
+                    output,
+                    plan.cch,
+                    plan.zeh,
+                    plan.termh,
+                    plan.dry_mass,
+                    plan.dry_mass,
+                    surface_flux,
+                    self._negative_count,
+                    np.int32(tracer_count),
+                    np.int32(nlat),
+                    np.int32(nlon),
+                    np.int32(nlane),
+                ),
+                shared_mem=noflux_smem,
+            )
+            flux_threads = 256 if is_hip else 64
+            flux_smem = flux_threads * self._fixed_flux_smem_levs * itemsize
+            flux_blocks = (work_size + flux_threads - 1) // flux_threads
+            self._kernel_fixed_flux(
+                (flux_blocks, nblock),
+                (flux_threads,),
+                (
+                    tracer,
+                    output,
+                    plan.cch,
+                    plan.zeh,
+                    plan.termh,
+                    plan.dry_mass,
+                    plan.dry_mass,
+                    plan.area_m2,
+                    plan.cgs,
+                    plan.kvh,
+                    plan.potbar,
+                    plan.rpdel,
+                    plan.rrho,
+                    plan.tmp1,
+                    scalar_type(plan.dt_s),
+                    plan.start_level,
+                    surface_flux,
+                    self._negative_count,
+                    np.int32(tracer_count),
+                    np.int32(nlat),
+                    np.int32(nlon),
+                    np.int32(nlane),
+                ),
+                shared_mem=flux_smem,
+            )
+            fb_threads = 256 if is_hip else 128
+            fb_blocks = (work_size + fb_threads - 1) // fb_threads
+            self._kernel_flux_fallback(
+                (fb_blocks, nblock),
+                (fb_threads,),
+                (
+                    tracer,
+                    output,
+                    plan.cch,
+                    plan.zeh,
+                    plan.termh,
+                    plan.dry_mass,
+                    plan.area_m2,
+                    plan.cgs,
+                    plan.kvh,
+                    plan.potbar,
+                    plan.rpdel,
+                    plan.rrho,
+                    plan.tmp1,
+                    scalar_type(plan.dt_s),
+                    plan.start_level,
+                    surface_flux,
+                    self._negative_count,
+                    np.int32(tracer_count),
+                    np.int32(nlev),
+                    np.int32(nlat),
+                    np.int32(nlon),
+                    np.int32(nlane),
+                ),
+            )
+            return
+
+        # General nlev != 47 path.
+        use_smem = (not is_hip) and (
+            (128 * nlev * itemsize <= 32768)
+            or (has_flux and 64 * nlev * itemsize <= 49152)
+        )
+        if use_smem and 128 * nlev * itemsize <= 32768:
+            threads = 128
+            shared_mem = threads * nlev * itemsize
+            kernel = self._kernel if has_flux else self._kernel_noflux
+        elif use_smem:
+            threads = 64
+            shared_mem = threads * nlev * itemsize
+            kernel = self._kernel if has_flux else self._kernel_noflux
+        else:
+            threads = 256 if is_hip else 128
+            shared_mem = 0
+            kernel = self._kernel_global if has_flux else self._kernel_global_noflux
+        blocks = (work_size + threads - 1) // threads
+        kernel(
+            (blocks, nblock),
             (threads,),
             (
                 tracer,
@@ -216,8 +383,6 @@ class CudaVdiffExecutor:
                 scalar_type(plan.dt_s),
                 plan.start_level,
                 surface_flux,
-                np.int32(bool(has_flux)),
-                qmx,
                 self._negative_count,
                 np.int32(tracer_count),
                 np.int32(nlev),
@@ -225,16 +390,10 @@ class CudaVdiffExecutor:
                 np.int32(nlon),
                 np.int32(nlane),
             ),
+            shared_mem=shared_mem,
         )
 
-    def _resolve_workspace(self, tracer: Any, workspace: Any | None) -> Any:
-        if workspace is None:
-            if self._qmx is None or self._qmx.shape != tracer.shape:
-                self._qmx = self._runtime.empty(
-                    tracer.shape,
-                    dtype=self._dtype,
-                )
-            return self._qmx
+    def _validate_workspace(self, tracer: Any, workspace: Any) -> None:
         self._validate_device_array(workspace, "workspace")
         if workspace.shape != tracer.shape or workspace.dtype != self._dtype:
             raise ValueError("CUDA VDIFF workspace must match tracer storage")
@@ -242,7 +401,6 @@ class CudaVdiffExecutor:
             raise ValueError("CUDA VDIFF workspace must be C-contiguous")
         if self._runtime.shares_memory(workspace, tracer):
             raise ValueError("CUDA VDIFF workspace must not overlap tracer input")
-        return workspace
 
     def _resolve_output(self, tracer: Any, output: Any | None) -> Any:
         if output is None:

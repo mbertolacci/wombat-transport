@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from importlib import import_module
+import os
 from typing import Any
 
 import numpy as np
@@ -18,6 +19,8 @@ class CudaDeviceInfo:
     device_id: int
     name: str
     compute_capability: str
+    warp_size: int = 32
+    backend: str = "cuda"
 
 
 @dataclass(frozen=True)
@@ -29,17 +32,52 @@ class TransferStats:
     explicit_synchronizations: int = 0
 
 
+def _gpu_runtime_mode() -> str:
+    mode = os.environ.get("WOMBAT_GPU_RUNTIME", "auto").strip().lower()
+    if mode not in {"auto", "cupy", "hip"}:
+        raise ValueError("WOMBAT_GPU_RUNTIME must be 'auto', 'cupy', or 'hip'")
+    return mode
+
+
+def _load_hip_backend() -> Any:
+    from wombat_transport.cuda._hip import get_hip_module
+
+    return get_hip_module()
+
+
 def require_cupy() -> Any:
+    mode = _gpu_runtime_mode()
+    if mode == "hip":
+        try:
+            return _load_hip_backend()
+        except Exception as exc:
+            raise CudaUnavailableError(
+                f"HIP runtime could not be initialized: {exc}"
+            ) from exc
+
+    cupy_error: Exception | None = None
     try:
         return import_module("cupy")
     except (ImportError, OSError) as exc:
-        raise CudaUnavailableError(
-            "CUDA execution requires the optional 'cuda' dependency extra"
-        ) from exc
+        cupy_error = exc
+
+    if mode == "auto":
+        try:
+            return _load_hip_backend()
+        except Exception:
+            pass
+
+    raise CudaUnavailableError(
+        "CUDA execution requires the optional 'cuda' dependency extra or ROCm HIP"
+    ) from cupy_error
+
+
+def is_hip_backend(array_module: Any) -> bool:
+    return getattr(array_module, "_wombat_gpu_backend", "cuda") == "hip"
 
 
 class CudaRuntime:
-    """Own one CUDA device and account for explicit array transfers."""
+    """Own one CUDA/HIP device and account for explicit array transfers."""
 
     def __init__(self, device_id: int = 0) -> None:
         cupy = require_cupy()
@@ -62,18 +100,30 @@ class CudaRuntime:
 
         raw_name = properties["name"]
         name = raw_name.decode() if isinstance(raw_name, bytes) else str(raw_name)
+        backend = "hip" if is_hip_backend(cupy) else "cuda"
+        warp_size = int(properties.get("warpSize", 64 if backend == "hip" else 32))
         self._cupy = cupy
         self._device = device
         self._device_info = CudaDeviceInfo(
             device_id=device_id,
             name=name,
             compute_capability=str(device.compute_capability),
+            warp_size=warp_size,
+            backend=backend,
         )
         self._host_to_device_count = 0
         self._host_to_device_bytes = 0
         self._device_to_host_count = 0
         self._device_to_host_bytes = 0
         self._explicit_synchronizations = 0
+
+    @property
+    def backend(self) -> str:
+        return self._device_info.backend
+
+    @property
+    def warp_size(self) -> int:
+        return self._device_info.warp_size
 
     @property
     def array_module(self) -> Any:

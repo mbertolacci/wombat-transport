@@ -116,6 +116,68 @@ extern "C" __global__ void prepare_surface_endpoints(
     dry_end[horizontal] = dry1 < 0.0 ? ps1 : dry1;
 }
 
+__device__ void average_poles_block(
+    double* pressure,
+    const double* rel_area,
+    int nlat,
+    int nlon,
+    double* s_south,
+    double* s_sw,
+    double* s_north,
+    double* s_nw
+) {
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    const int pair_count = 2 * nlon;
+    const int chunk = (pair_count + stride - 1) / stride;
+    const int start = tid * chunk;
+    const int stop = start + chunk < pair_count ? start + chunk : pair_count;
+    double south = 0.0;
+    double south_weight = 0.0;
+    double north = 0.0;
+    double north_weight = 0.0;
+    for (int idx = start; idx < stop; ++idx) {
+        const int lat = idx / nlon;
+        const int lon = idx - lat * nlon;
+        const int s_h = lat * nlon + lon;
+        const int n_h = (nlat - 2 + lat) * nlon + lon;
+        south += pressure[s_h] * rel_area[s_h];
+        south_weight += rel_area[s_h];
+        north += pressure[n_h] * rel_area[n_h];
+        north_weight += rel_area[n_h];
+    }
+    s_south[tid] = south;
+    s_sw[tid] = south_weight;
+    s_north[tid] = north;
+    s_nw[tid] = north_weight;
+    __syncthreads();
+    if (tid == 0) {
+        double s_tot = 0.0;
+        double sw_tot = 0.0;
+        double n_tot = 0.0;
+        double nw_tot = 0.0;
+        const int active = (pair_count + chunk - 1) / chunk;
+        for (int idx = 0; idx < active; ++idx) {
+            s_tot += s_south[idx];
+            sw_tot += s_sw[idx];
+            n_tot += s_north[idx];
+            nw_tot += s_nw[idx];
+        }
+        s_south[0] = s_tot / sw_tot;
+        s_north[0] = n_tot / nw_tot;
+    }
+    __syncthreads();
+    const double south_mean = s_south[0];
+    const double north_mean = s_north[0];
+    for (int lon = tid; lon < nlon; lon += stride) {
+        pressure[lon] = south_mean;
+        pressure[nlon + lon] = south_mean;
+        pressure[(nlat - 2) * nlon + lon] = north_mean;
+        pressure[(nlat - 1) * nlon + lon] = north_mean;
+    }
+    __syncthreads();
+}
+
 extern "C" __global__ void average_surface_endpoint_poles(
     double* wet_start,
     double* wet_end,
@@ -125,13 +187,17 @@ extern "C" __global__ void average_surface_endpoint_poles(
     int nlat,
     int nlon
 ) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) {
+    __shared__ double s_south[256];
+    __shared__ double s_sw[256];
+    __shared__ double s_north[256];
+    __shared__ double s_nw[256];
+    if (blockIdx.x != 0) {
         return;
     }
-    average_poles(wet_start, area, nlat, nlon);
-    average_poles(wet_end, area, nlat, nlon);
-    average_poles(dry_start, area, nlat, nlon);
-    average_poles(dry_end, area, nlat, nlon);
+    average_poles_block(wet_start, area, nlat, nlon, s_south, s_sw, s_north, s_nw);
+    average_poles_block(wet_end, area, nlat, nlon, s_south, s_sw, s_north, s_nw);
+    average_poles_block(dry_start, area, nlat, nlon, s_south, s_sw, s_north, s_nw);
+    average_poles_block(dry_end, area, nlat, nlon, s_south, s_sw, s_north, s_nw);
 }
 
 extern "C" __global__ void interpolate_step_meteorology(
@@ -558,14 +624,29 @@ extern "C" __global__ void tpcore_sum_pressure_delta(
     double* pressure_delta,
     int horizontal_size
 ) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) {
+    __shared__ double s_sum[256];
+    if (blockIdx.x != 0) {
         return;
     }
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    const int chunk = (horizontal_size + stride - 1) / stride;
+    const int start = tid * chunk;
+    const int stop = start + chunk < horizontal_size ? start + chunk : horizontal_size;
     double total = 0.0;
-    for (int horizontal = 0; horizontal < horizontal_size; ++horizontal) {
+    for (int horizontal = start; horizontal < stop; ++horizontal) {
         total += terms[horizontal];
     }
-    pressure_delta[0] = total;
+    s_sum[tid] = total;
+    __syncthreads();
+    if (tid == 0) {
+        double final_total = 0.0;
+        const int active = (horizontal_size + chunk - 1) / chunk;
+        for (int idx = 0; idx < active; ++idx) {
+            final_total += s_sum[idx];
+        }
+        pressure_delta[0] = final_total;
+    }
 }
 
 extern "C" __global__ void tpcore_apply_pressure_fix(
@@ -593,11 +674,15 @@ extern "C" __global__ void tpcore_average_pressure_poles(
     int nlat,
     int nlon
 ) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) {
+    __shared__ double s_south[256];
+    __shared__ double s_sw[256];
+    __shared__ double s_north[256];
+    __shared__ double s_nw[256];
+    if (blockIdx.x != 0) {
         return;
     }
-    average_poles(p1, rel_area, nlat, nlon);
-    average_poles(p2, rel_area, nlat, nlon);
+    average_poles_block(p1, rel_area, nlat, nlon, s_south, s_sw, s_north, s_nw);
+    average_poles_block(p2, rel_area, nlat, nlon, s_south, s_sw, s_north, s_nw);
 }
 
 extern "C" __global__ void tpcore_prepare_mass_flux(
@@ -1043,16 +1128,30 @@ extern "C" __global__ void compute_vdiff_start_level(
     int nlat,
     int nlon
 ) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) {
+    __shared__ double s_sum[256];
+    if (blockIdx.x != 0) {
         return;
     }
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
     const int horizontal_size = nlat * nlon;
-    double surface_pressure_total = 0.0;
-    for (int horizontal = 0; horizontal < horizontal_size; ++horizontal) {
-        surface_pressure_total += wet_surface_pressure[horizontal];
+    double local_total = 0.0;
+    for (int horizontal = tid; horizontal < horizontal_size; horizontal += stride) {
+        local_total += wet_surface_pressure[horizontal];
+    }
+    s_sum[tid] = local_total;
+    __syncthreads();
+    for (int offset = stride >> 1; offset > 0; offset >>= 1) {
+        if (tid < offset) {
+            s_sum[tid] += s_sum[tid + offset];
+        }
+        __syncthreads();
+    }
+    if (tid != 0) {
+        return;
     }
     const double mean_surface_pressure =
-        surface_pressure_total / static_cast<double>(horizontal_size);
+        s_sum[0] / static_cast<double>(horizontal_size);
     int break_index = 0;
     for (int top = nlev - 1; top >= 0; --top) {
         const int bottom = nlev - 1 - top;
@@ -1074,32 +1173,32 @@ extern "C" __global__ void compute_vdiff_start_level(
 }
 
 extern "C" __global__ void prepare_vdiff_double(
-    const double* u_bottom,
-    const double* v_bottom,
-    const double* temperature_bottom,
-    const double* sphu_bottom,
-    const double* wet_surface_pressure,
-    const double* pblh,
-    const double* hflux,
-    const double* eflux,
-    const double* ustar,
-    const double* area,
-    const double* hyai,
-    const double* hybi,
-    const double* delp_dry_top,
+    const double* __restrict__ u_bottom,
+    const double* __restrict__ v_bottom,
+    const double* __restrict__ temperature_bottom,
+    const double* __restrict__ sphu_bottom,
+    const double* __restrict__ wet_surface_pressure,
+    const double* __restrict__ pblh,
+    const double* __restrict__ hflux,
+    const double* __restrict__ eflux,
+    const double* __restrict__ ustar,
+    const double* __restrict__ area,
+    const double* __restrict__ hyai,
+    const double* __restrict__ hybi,
+    const double* __restrict__ delp_dry_top,
     double dt_s,
-    const int* start_level,
-    double* plan_cch,
-    double* plan_zeh,
-    double* plan_termh,
-    double* plan_cgs,
-    double* plan_kvh,
-    double* plan_potbar,
-    double* plan_rpdel,
-    double* plan_rrho,
-    double* plan_tmp1,
-    double* dry_mass_top,
-    double* sphu_after_top,
+    const int* __restrict__ start_level,
+    double* __restrict__ plan_cch,
+    double* __restrict__ plan_zeh,
+    double* __restrict__ plan_termh,
+    double* __restrict__ plan_cgs,
+    double* __restrict__ plan_kvh,
+    double* __restrict__ plan_potbar,
+    double* __restrict__ plan_rpdel,
+    double* __restrict__ plan_rrho,
+    double* __restrict__ plan_tmp1,
+    double* __restrict__ dry_mass_top,
+    double* __restrict__ sphu_after_top,
     int nlev,
     int nlat,
     int nlon
@@ -1109,92 +1208,67 @@ extern "C" __global__ void prepare_vdiff_double(
     if (horizontal >= horizontal_size) {
         return;
     }
-    const int lat = horizontal / nlon;
-    const int lon = horizontal - lat * nlon;
     const double ps = wet_surface_pressure[horizontal];
-    double pmid[47];
-    double pint[48];
-    double rpdel[47];
-    double rpdeli[47];
-    double zm[47];
-    double thp[47];
-    double virtual_temperature[47];
-    double bxheight[47];
-    double kvf[48];
-    double kvh[48];
-    double cgsh[48];
-    double cgs[48];
-    double potbar[48];
-    double cah[47];
-    double cch[47];
-    double zeh[47];
-    double termh[47];
-    double shmx[47];
-    double zfq[47];
-    double sphu_diffused[47];
+    const double area_val = area[horizontal];
 
-    for (int edge_top = 0; edge_top <= nlev; ++edge_top) {
-        const int edge_bottom = nlev - edge_top;
-        pint[edge_top] =
-            (hyai[edge_bottom] + hybi[edge_bottom] * ps) * 100.0;
-        kvf[edge_top] = 0.0;
-        kvh[edge_top] = 0.0;
-        cgsh[edge_top] = 0.0;
-        cgs[edge_top] = 0.0;
-        potbar[edge_top] = 0.0;
-    }
-    for (int top = 0; top < nlev; ++top) {
-        const int bottom = nlev - 1 - top;
+    // Pass 1 (bottom-to-top): compute dry_mass, rpdel, zm (staged in plan_cch),
+    // thp (staged in plan_zeh), and zero-initialize edge arrays.
+    plan_kvh[nlev * horizontal_size + horizontal] = 0.0;
+    plan_cgs[nlev * horizontal_size + horizontal] = 0.0;
+    plan_potbar[nlev * horizontal_size + horizontal] = 0.0;
+
+    double cumulative_height = 0.0;
+    double pmid_surface = 0.0;
+    double rpdel_surface = 0.0;
+    for (int lev_down = nlev - 1; lev_down >= 0; --lev_down) {
+        const int bottom = nlev - 1 - lev_down;
         const int source = bottom * horizontal_size + horizontal;
+        const int target = lev_down * horizontal_size + horizontal;
         const double q = sphu_bottom[source];
         const double temperature = temperature_bottom[source];
         const double water_vapor =
             28.9644 * q / (18.016 * (1.0 - q));
         const double xh2o = water_vapor / (1.0 + water_vapor);
-        virtual_temperature[top] = temperature / (
+        const double tv = temperature / (
             1.0 - xh2o * (1.0 - 18.016 / 28.9644)
         );
-        const double edge_lower =
-            hyai[bottom] + hybi[bottom] * ps;
-        const double edge_upper =
-            hyai[bottom + 1] + hybi[bottom + 1] * ps;
-        pmid[top] = 0.5 * (edge_lower + edge_upper) * 100.0;
-        bxheight[top] = 287.0 / 9.80665 * virtual_temperature[top]
-            * log(edge_lower / edge_upper);
-        rpdel[top] = 1.0 / (pint[top + 1] - pint[top]);
-        rpdeli[top] = 0.0;
-        cch[top] = 0.0;
-        zeh[top] = 0.0;
-        termh[top] = 0.0;
-        cah[top] = 0.0;
-        dry_mass_top[top * horizontal_size + horizontal] =
-            delp_dry_top[top * horizontal_size + horizontal]
-            * 100.0 / 9.80665 * area[horizontal];
-    }
-    for (int top = 0; top < nlev - 1; ++top) {
-        rpdeli[top] = 1.0 / (pmid[top + 1] - pmid[top]);
-    }
-    double cumulative_height = 0.0;
-    for (int lev_down = nlev - 1; lev_down >= 0; --lev_down) {
-        cumulative_height += bxheight[lev_down];
-        const int source =
-            (nlev - 1 - lev_down) * horizontal_size + horizontal;
-        const double temperature = temperature_bottom[source];
-        thp[lev_down] = temperature
-            * pow(1.0e5 / pmid[lev_down], 287.0 / 1004.64);
-        zm[lev_down] = cumulative_height
-            - log(pmid[lev_down] / pint[lev_down])
-            * (287.0 / 9.80665) * virtual_temperature[lev_down];
+        const double edge_lower = hyai[bottom] + hybi[bottom] * ps;
+        const double edge_upper = hyai[bottom + 1] + hybi[bottom + 1] * ps;
+        const double pint_top = edge_upper * 100.0;
+        const double pint_bot = edge_lower * 100.0;
+        const double pmid_val = 0.5 * (edge_lower + edge_upper) * 100.0;
+        const double bxheight_val =
+            287.0 / 9.80665 * tv * log(edge_lower / edge_upper);
+        const double rpdel_val = 1.0 / (pint_bot - pint_top);
+        if (lev_down == nlev - 1) {
+            pmid_surface = pmid_val;
+            rpdel_surface = rpdel_val;
+        }
+        plan_rpdel[target] = rpdel_val;
+        dry_mass_top[target] =
+            delp_dry_top[target] * 100.0 / 9.80665 * area_val;
+        cumulative_height += bxheight_val;
+        plan_zeh[target] = temperature
+            * pow(1.0e5 / pmid_val, 287.0 / 1004.64);
+        plan_cch[target] = cumulative_height
+            - log(pmid_val / pint_top) * (287.0 / 9.80665) * tv;
+        plan_kvh[target] = 0.0;
+        plan_cgs[target] = 0.0;
+        plan_potbar[target] = 0.0;
     }
 
     const double water_flux = eflux[horizontal] / 2.5104e6;
-    const double tmp1 = dt_s * 9.80665 * rpdel[nlev - 1];
+    const double tmp1 = dt_s * 9.80665 * rpdel_surface;
     const double dshbot = water_flux * tmp1;
+
+    // Pass 2: free-troposphere eddy diffusivity kvf -> plan_kvh.
     for (int lev = 0; lev < nlev - 1; ++lev) {
         const int bottom = nlev - 1 - lev;
         const int next_bottom = nlev - 2 - lev;
         const int center = bottom * horizontal_size + horizontal;
         const int next = next_bottom * horizontal_size + horizontal;
+        const int t_lev = lev * horizontal_size + horizontal;
+        const int t_next = (lev + 1) * horizontal_size + horizontal;
         double dvdz2 =
             (u_bottom[center] - u_bottom[next])
             * (u_bottom[center] - u_bottom[next]);
@@ -1204,11 +1278,11 @@ extern "C" __global__ void prepare_vdiff_double(
         if (dvdz2 < 1.0e-36) {
             dvdz2 = 1.0e-36;
         }
-        const double dz = zm[lev] - zm[lev + 1];
+        const double dz = plan_cch[t_lev] - plan_cch[t_next];
         dvdz2 /= dz * dz;
-        const double thv_lev = thp[lev]
+        const double thv_lev = plan_zeh[t_lev]
             * (1.0 + (461.0 / 287.0 - 1.0) * sphu_bottom[center]);
-        const double thv_next = thp[lev + 1]
+        const double thv_next = plan_zeh[t_next]
             * (1.0 + (461.0 / 287.0 - 1.0) * sphu_bottom[next]);
         const double sstab = 9.80665 * 2.0 * (thv_lev - thv_next)
             / ((thv_lev + thv_next) * dz);
@@ -1227,20 +1301,19 @@ extern "C" __global__ void prepare_vdiff_double(
         if (value < 0.01) {
             value = 0.01;
         }
-        kvf[lev + 1] = value;
-    }
-    for (int edge = 0; edge <= nlev; ++edge) {
-        kvh[edge] = kvf[edge];
+        plan_kvh[t_next] = value;
     }
 
+    // Pass 3: non-local PBL diffusivity and counter-gradient cgs.
     const int surface_source = horizontal;
     const double surface_temperature = temperature_bottom[surface_source];
     const double surface_q = sphu_bottom[surface_source];
-    const double rrho = 287.0 * surface_temperature / pmid[nlev - 1];
+    const double thp_srf = plan_zeh[(nlev - 1) * horizontal_size + horizontal];
+    const double rrho = 287.0 * surface_temperature / pmid_surface;
     const double khfs = hflux[horizontal] * rrho / 1004.64;
     const double kshfs = water_flux * rrho;
-    const double thvsrf = thp[nlev - 1] * (1.0 + 0.61 * surface_q);
-    const double heatv = khfs + 0.61 * thp[nlev - 1] * kshfs;
+    const double thvsrf = thp_srf * (1.0 + 0.61 * surface_q);
+    const double heatv = khfs + 0.61 * thp_srf * kshfs;
     const double sign_heat = heatv < 0.0 ? -1.0e-10 : 1.0e-10;
     const double ustar_value = ustar[horizontal];
     const double pblh_value = pblh[horizontal];
@@ -1267,11 +1340,12 @@ extern "C" __global__ void prepare_vdiff_double(
 
     const int start = start_level[0];
     for (int lev = nlev - 1; lev > start; --lev) {
-        const double zm_value = zm[lev];
+        const int t_lev = lev * horizontal_size + horizontal;
+        const double zm_value = plan_cch[t_lev];
         if (zm_value >= pblh_value) {
             continue;
         }
-        const double zp = zm[lev - 1];
+        const double zp = plan_cch[(lev - 1) * horizontal_size + horizontal];
         const double zmzp = 0.5 * (zm_value + zp);
         const double zh = zmzp / pblh_value;
         const double zl = zmzp / obklen;
@@ -1279,31 +1353,32 @@ extern "C" __global__ void prepare_vdiff_double(
         if (zh <= 1.0) {
             zzh = (1.0 - zh) * (1.0 - zh);
         }
-        double pblk = 0.0;
-        double pr = 0.0;
+        const double kvf_val = plan_kvh[t_lev];
         if (heatv <= 0.0) {
-            pblk = zl <= 1.0
+            const double pblk = zl <= 1.0
                 ? fak1 * zh * zzh / (1.0 + 5.0 * zl)
                 : fak1 * zh * zzh / (5.0 + zl);
-            kvh[lev] = pblk > kvf[lev] ? pblk : kvf[lev];
+            plan_kvh[t_lev] = pblk > kvf_val ? pblk : kvf_val;
         } else {
+            double pblk = 0.0;
+            double pr = 0.0;
             if (zh < 0.1) {
                 const double term = pow(1.0 - 15.0 * zl, 1.0 / 3.0);
                 pblk = fak1 * zh * zzh * term;
                 pr = term / sqrt(1.0 - 15.0 * zl);
             } else {
                 pblk = fak2 * zh * zzh;
-                cgs[lev] = fak3 / (pblh_value * wm);
+                plan_cgs[t_lev] = fak3 / (pblh_value * wm);
                 pr = phiminv / phihinv
                     + (8.50 * 0.1 * 0.4) * fak3 / 8.50;
-                cgsh[lev] = kshfs * cgs[lev];
             }
             const double kh = pblk / pr;
-            kvh[lev] = kh > kvf[lev] ? kh : kvf[lev];
+            plan_kvh[t_lev] = kh > kvf_val ? kh : kvf_val;
         }
     }
 
-    potbar[0] = 0.0;
+    // Pass 4: potbar.
+    plan_potbar[horizontal] = 0.0;
     for (int lev = 1; lev < nlev; ++lev) {
         const int bottom = nlev - 1 - lev;
         const int previous_bottom = bottom + 1;
@@ -1313,91 +1388,109 @@ extern "C" __global__ void prepare_vdiff_double(
         const double previous_temperature = temperature_bottom[
             previous_bottom * horizontal_size + horizontal
         ];
-        potbar[lev] = pint[lev]
+        const double pint_lev =
+            (hyai[nlev - lev] + hybi[nlev - lev] * ps) * 100.0;
+        plan_potbar[lev * horizontal_size + horizontal] = pint_lev
             / (0.5 * (temperature + previous_temperature));
     }
-    potbar[nlev] = pint[nlev] / surface_temperature;
+    const double pint_srf = (hyai[0] + hybi[0] * ps) * 100.0;
+    plan_potbar[nlev * horizontal_size + horizontal] =
+        pint_srf / surface_temperature;
 
+    // Pass 5: shmx staged in sphu_after_top.
     bool restore = false;
     for (int lev = 0; lev < nlev; ++lev) {
         const int bottom = nlev - 1 - lev;
-        shmx[lev] = sphu_bottom[bottom * horizontal_size + horizontal];
+        sphu_after_top[lev * horizontal_size + horizontal] =
+            sphu_bottom[bottom * horizontal_size + horizontal];
     }
     if (start < nlev - 1) {
         const double ztodtgor = dt_s * 9.80665 / 287.0;
         for (int lev = start; lev < nlev; ++lev) {
             const int bottom = nlev - 1 - lev;
+            const int target = lev * horizontal_size + horizontal;
+            const int next_edge = (lev + 1) * horizontal_size + horizontal;
             const double source_q =
                 sphu_bottom[bottom * horizontal_size + horizontal];
-            const double scale = ztodtgor * rpdel[lev];
-            shmx[lev] = source_q + scale * (
-                potbar[lev + 1] * kvh[lev + 1] * cgsh[lev + 1]
-                - potbar[lev] * kvh[lev] * cgsh[lev]
+            const double scale = ztodtgor * plan_rpdel[target];
+            const double shmx_val = source_q + scale * (
+                plan_potbar[next_edge] * plan_kvh[next_edge] * (kshfs * plan_cgs[next_edge])
+                - plan_potbar[target] * plan_kvh[target] * (kshfs * plan_cgs[target])
             );
-            if (shmx[lev] < 1.0e-12) {
+            sphu_after_top[target] = shmx_val;
+            if (shmx_val < 1.0e-12) {
                 restore = true;
             }
         }
         if (restore) {
             for (int lev = start; lev < nlev; ++lev) {
                 const int bottom = nlev - 1 - lev;
-                shmx[lev] =
+                sphu_after_top[lev * horizontal_size + horizontal] =
                     sphu_bottom[bottom * horizontal_size + horizontal];
             }
         }
     }
 
+    // Pass 6: fused cah/cch/termh/zeh + zfq forward sweep (zm & thp no longer needed).
     const double gorsq = (9.80665 / 287.0) * (9.80665 / 287.0);
+    double cch_cur = 0.0;
+    double zeh_prev = 0.0;
+    double zfq_prev = 0.0;
+    double pmid_cur = 0.5 * (
+        (hyai[nlev - 1] + hybi[nlev - 1] * ps)
+        + (hyai[nlev] + hybi[nlev] * ps)
+    ) * 100.0;
     for (int lev = 0; lev < nlev - 1; ++lev) {
-        const double tmp2 = dt_s * gorsq * rpdeli[lev]
-            * potbar[lev + 1] * potbar[lev + 1];
-        cah[lev] = kvh[lev + 1] * tmp2 * rpdel[lev];
-        cch[lev + 1] = kvh[lev + 1] * tmp2 * rpdel[lev + 1];
-    }
-    termh[0] = 1.0 / (1.0 + cah[0]);
-    zeh[0] = cah[0] * termh[0];
-    for (int lev = 1; lev < nlev - 1; ++lev) {
-        termh[lev] = 1.0 / (
-            1.0 + cah[lev] + cch[lev] * (1.0 - zeh[lev - 1])
-        );
-        zeh[lev] = cah[lev] * termh[lev];
+        const int target = lev * horizontal_size + horizontal;
+        const int next_target = (lev + 1) * horizontal_size + horizontal;
+        const int next_bottom = nlev - 2 - lev;
+        const double pmid_next = 0.5 * (
+            (hyai[next_bottom] + hybi[next_bottom] * ps)
+            + (hyai[next_bottom + 1] + hybi[next_bottom + 1] * ps)
+        ) * 100.0;
+        const double rpdeli_val = 1.0 / (pmid_next - pmid_cur);
+        pmid_cur = pmid_next;
+
+        const double pot_next = plan_potbar[next_target];
+        const double kvh_next = plan_kvh[next_target];
+        const double tmp2 = dt_s * gorsq * rpdeli_val * pot_next * pot_next;
+        const double cah_val = kvh_next * tmp2 * plan_rpdel[target];
+        const double cch_next = kvh_next * tmp2 * plan_rpdel[next_target];
+
+        plan_cch[target] = cch_cur;
+        const double termh_val = (lev == 0)
+            ? (1.0 / (1.0 + cah_val))
+            : (1.0 / (1.0 + cah_val + cch_cur * (1.0 - zeh_prev)));
+        const double zeh_val = cah_val * termh_val;
+        plan_termh[target] = termh_val;
+        plan_zeh[target] = zeh_val;
+
+        const double shmx_val = sphu_after_top[target];
+        const double zfq_val = (lev == 0)
+            ? (shmx_val * termh_val)
+            : ((shmx_val + cch_cur * zfq_prev) * termh_val);
+        sphu_after_top[target] = zfq_val;
+
+        cch_cur = cch_next;
+        zeh_prev = zeh_val;
+        zfq_prev = zfq_val;
     }
 
-    zfq[0] = shmx[0] * termh[0];
-    for (int lev = 1; lev < nlev - 1; ++lev) {
-        zfq[lev] = (shmx[lev] + cch[lev] * zfq[lev - 1])
-            * termh[lev];
-    }
-    const double tmp1d =
-        1.0 / (1.0 + cch[nlev - 1] * (1.0 - zeh[nlev - 2]));
-    zfq[nlev - 1] = (
-        shmx[nlev - 1] + dshbot
-        + cch[nlev - 1] * zfq[nlev - 2]
-    ) * tmp1d;
-    sphu_diffused[nlev - 1] = zfq[nlev - 1];
+    const int last_target = (nlev - 1) * horizontal_size + horizontal;
+    plan_cch[last_target] = cch_cur;
+    plan_zeh[last_target] = 0.0;
+    plan_termh[last_target] = 0.0;
+    const double tmp1d = 1.0 / (1.0 + cch_cur * (1.0 - zeh_prev));
+    double next_q = (sphu_after_top[last_target] + dshbot + cch_cur * zfq_prev) * tmp1d;
+    sphu_after_top[last_target] = next_q < 1.0e-12 ? 0.0 : next_q;
+
+    // Pass 7: backward sweep for sphu_after_top.
     for (int lev = nlev - 2; lev >= 0; --lev) {
-        sphu_diffused[lev] =
-            zfq[lev] + zeh[lev] * sphu_diffused[lev + 1];
+        const int target = lev * horizontal_size + horizontal;
+        next_q = sphu_after_top[target] + plan_zeh[target] * next_q;
+        sphu_after_top[target] = next_q < 1.0e-12 ? 0.0 : next_q;
     }
 
-    for (int lev = 0; lev < nlev; ++lev) {
-        const int center = lev * horizontal_size + horizontal;
-        plan_cch[center] = cch[lev];
-        plan_zeh[center] = zeh[lev];
-        plan_termh[center] = termh[lev];
-        plan_rpdel[center] = rpdel[lev];
-        double humidity = sphu_diffused[lev];
-        if (humidity < 1.0e-12) {
-            humidity = 0.0;
-        }
-        sphu_after_top[center] = humidity;
-    }
-    for (int edge = 0; edge <= nlev; ++edge) {
-        const int target = edge * horizontal_size + horizontal;
-        plan_cgs[target] = cgs[edge];
-        plan_kvh[target] = kvh[edge];
-        plan_potbar[target] = potbar[edge];
-    }
     plan_rrho[horizontal] = rrho;
     plan_tmp1[horizontal] = tmp1;
 }

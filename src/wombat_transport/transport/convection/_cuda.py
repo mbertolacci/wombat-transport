@@ -44,11 +44,20 @@ class CudaConvectionExecutor:
             cuda_type = "double"
         else:
             raise ValueError("CUDA convection supports only float32 and float64")
-        expression = f"apply_convection<{cuda_type}>"
-        module = load_raw_module("convection.cu", name_expressions=(expression,))
+        prep_expression = f"prepare_convection_columns<{cuda_type}>"
+        smem_expression = f"apply_convection<{cuda_type}, true>"
+        global_expression = f"apply_convection<{cuda_type}, false>"
+        module = load_raw_module(
+            "convection.cu",
+            name_expressions=(prep_expression, smem_expression, global_expression),
+        )
         self._runtime = runtime
         self._dtype = resolved_dtype
-        self._kernel = module.get_function(expression)
+        self._prep_kernel = module.get_function(prep_expression)
+        self._kernel = module.get_function(smem_expression)
+        self._kernel_global = module.get_function(global_expression)
+        self._column_shape: tuple[int, int, int] | None = None
+        self._column_buffers: dict[str, Any] = {}
 
     @property
     def dtype(self) -> np.dtype[Any]:
@@ -102,7 +111,6 @@ class CudaConvectionExecutor:
 
         self._validate(tracer_blocks, plan, tracer_count)
         nblock, nlev, nlat, nlon, lane_width = tracer_blocks.shape
-        _ = nblock
         if diagnostics:
             if diag14_mass_flux is None:
                 diag14_mass_flux = self._runtime.zeros(
@@ -114,26 +122,71 @@ class CudaConvectionExecutor:
         elif diag14_mass_flux is not None:
             raise ValueError("CUDA convection diagnostics output requires diagnostics=True")
 
-        work_size = nlat * nlon * tracer_count
-        threads = 128
-        blocks = (work_size + threads - 1) // threads
         scalar_type = self._dtype.type
-        self._kernel(
-            (blocks,),
+        buf = self._ensure_column_buffers(nlev, nlat, nlon)
+        ncol = nlat * nlon
+        prep_threads = 128
+        self._prep_kernel(
+            ((ncol + prep_threads - 1) // prep_threads,),
+            (prep_threads,),
+            (
+                plan.cmfmc,
+                plan.delp_hpa,
+                plan.delp_dry,
+                plan.bmass,
+                plan.dqrcu,
+                plan.reevapcn,
+                np.int32(plan.reconstruct_conv_precip_flux),
+                scalar_type(plan.internal_dt_s),
+                buf["cloud_base"],
+                buf["min_active"],
+                buf["mixes_below"],
+                buf["has_convection"],
+                buf["mass_below"],
+                buf["cmfmc_base"],
+                buf["inv_denom"],
+                buf["inv_denom_qc"],
+                buf["dt_over_bmass"],
+                np.int32(nlev),
+                np.int32(nlat),
+                np.int32(nlon),
+            ),
+        )
+
+        work_size = ncol * lane_width
+        itemsize = int(self._dtype.itemsize)
+        is_hip = self._runtime.device_info.backend == "hip"
+        # Avoid LDS occupancy throttling on AMD CDNA (64 KiB LDS/CU, wave64).
+        use_smem = (not is_hip) and (128 * nlev * itemsize <= 32768)
+        if use_smem:
+            threads = 128
+            shared_mem = threads * nlev * itemsize
+            kernel = self._kernel
+        else:
+            threads = 256 if is_hip else 128
+            shared_mem = 0
+            kernel = self._kernel_global
+        blocks = (work_size + threads - 1) // threads
+        kernel(
+            (blocks, nblock),
             (threads,),
             (
                 tracer_blocks,
                 diag14_mass_flux if diagnostics else tracer_blocks,
                 plan.cmfmc,
                 plan.dtrain,
-                plan.delp_hpa,
                 plan.delp_dry,
-                plan.bmass,
-                plan.dqrcu,
-                plan.reevapcn,
+                buf["dt_over_bmass"],
                 plan.area_m2,
+                buf["cloud_base"],
+                buf["min_active"],
+                buf["mixes_below"],
+                buf["has_convection"],
+                buf["mass_below"],
+                buf["cmfmc_base"],
+                buf["inv_denom"],
+                buf["inv_denom_qc"],
                 np.int32(diagnostics),
-                np.int32(plan.reconstruct_conv_precip_flux),
                 np.int32(plan.internal_steps),
                 scalar_type(plan.internal_dt_s),
                 np.int32(tracer_count),
@@ -142,11 +195,36 @@ class CudaConvectionExecutor:
                 np.int32(nlon),
                 np.int32(lane_width),
             ),
+            shared_mem=shared_mem,
         )
         return CudaConvectionResult(
             tracer_blocks=tracer_blocks,
             diag14_mass_flux=diag14_mass_flux,
         )
+
+    def _ensure_column_buffers(
+        self,
+        nlev: int,
+        nlat: int,
+        nlon: int,
+    ) -> dict[str, Any]:
+        shape = (nlev, nlat, nlon)
+        if self._column_shape == shape:
+            return self._column_buffers
+        ncol = nlat * nlon
+        self._column_buffers = {
+            "cloud_base": self._runtime.empty((ncol,), dtype=np.int32),
+            "min_active": self._runtime.empty((ncol,), dtype=np.int32),
+            "mixes_below": self._runtime.empty((ncol,), dtype=np.int32),
+            "has_convection": self._runtime.empty((ncol,), dtype=np.int32),
+            "mass_below": self._runtime.empty((ncol,), dtype=self._dtype),
+            "cmfmc_base": self._runtime.empty((ncol,), dtype=self._dtype),
+            "inv_denom": self._runtime.empty((ncol,), dtype=self._dtype),
+            "inv_denom_qc": self._runtime.empty((ncol,), dtype=self._dtype),
+            "dt_over_bmass": self._runtime.empty((nlev, ncol), dtype=self._dtype),
+        }
+        self._column_shape = shape
+        return self._column_buffers
 
     def _validate(
         self,

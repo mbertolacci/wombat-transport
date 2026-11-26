@@ -75,9 +75,15 @@ class CudaObsSampler:
             snapshot.forcing.temperature_k
         )
         field_count = int(plan.field_tracer.size)
-        threads = 128
+        if plan.first_unexpired >= plan.entry_count:
+            return
+        first_field = int(plan.entry_field_start[plan.first_unexpired])
+        active_fields = field_count - first_field
+        if active_fields <= 0:
+            return
+        threads = 256 if self._runtime.device_info.backend == "hip" else 128
         self._kernel(
-            ((field_count + threads - 1) // threads,),
+            ((active_fields + threads - 1) // threads,),
             (threads,),
             (
                 blocks,
@@ -91,6 +97,7 @@ class CudaObsSampler:
                 self._hybi,
                 np.int64(step_time_us),
                 np.int32(plan.first_unexpired),
+                np.int32(first_field),
                 device.arrays["field_entry"],
                 device.arrays["field_tracer"],
                 device.arrays["field_to_accumulator"],

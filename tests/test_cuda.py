@@ -37,7 +37,8 @@ def test_importing_cuda_support_does_not_import_cupy():
                 "import sys; "
                 "import wombat_transport.cuda; "
                 "import wombat_transport.transport.pbl._cuda; "
-                "assert 'cupy' not in sys.modules"
+                "assert 'cupy' not in sys.modules; "
+                "assert 'wombat_transport.cuda._hip' not in sys.modules"
             ),
         ],
         check=False,
@@ -46,6 +47,35 @@ def test_importing_cuda_support_does_not_import_cupy():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_compile_options_translate_nvrtc_flags_for_hip_backend():
+    from wombat_transport.cuda.modules import (
+        STRICT_CUDA_OPTIONS,
+        STRICT_HIP_OPTIONS,
+        _resolve_compile_options,
+    )
+
+    cuda_opts = STRICT_CUDA_OPTIONS + ("-DWOMBAT_WARP_SIZE=32",)
+    assert _resolve_compile_options(cuda_opts, hip_backend=False) == cuda_opts
+
+    hip_opts = STRICT_CUDA_OPTIONS + (
+        "-DWOMBAT_WARP_SIZE=64",
+        "-DWOMBAT_TPCORE_HOIST_VERTICAL_INDEX=1",
+    )
+    assert _resolve_compile_options(hip_opts, hip_backend=True) == (
+        *STRICT_HIP_OPTIONS,
+        "-DWOMBAT_WARP_SIZE=64",
+        "-DWOMBAT_TPCORE_HOIST_VERTICAL_INDEX=1",
+    )
+
+
+def test_gpu_runtime_env_rejects_unknown_mode(monkeypatch):
+    from wombat_transport.cuda.runtime import require_cupy
+
+    monkeypatch.setenv("WOMBAT_GPU_RUNTIME", "bogus")
+    with pytest.raises(ValueError, match="WOMBAT_GPU_RUNTIME"):
+        require_cupy()
 
 
 def _cuda_runtime_or_skip() -> CudaRuntime:

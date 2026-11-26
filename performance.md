@@ -4271,3 +4271,99 @@ SpeciesConc files were byte-identical. P-core SMT is therefore rejected for the
 single-process latency target; continue to use one worker per physical P-core.
 Raw ignored results are under
 `benchmark-results/smt-pcore-512-20260725/`.
+
+## AMD HIP backend and GPU transport kernel optimization (2026-11-26)
+
+Added a native AMD ROCm/HIP backend (`src/wombat_transport/cuda/_hip.py` over
+host `libamdhip64`/`libhiprtc`, selectable via `WOMBAT_GPU_RUNTIME=auto|cupy|hip`,
+with wave64 default `block_width = min(64, n_tracers)`) and optimized the GPU
+transport and ObsOperator kernels while maintaining strict GEOS-Chem parity
+(`41/41` `tests/test_cuda*.py` passing on MI210, V100-32GB, and RTX 4070 Ti
+SUPER; `max_rel <= 4.05e-14`, `mass_err <= 8.40e-16` in `float64`).
+
+### Retained optimizations
+
+- **GPU preparation (`preparation.cu`):** Parallelized single-thread reductions
+  (`tpcore_sum_pressure_delta`, `compute_vdiff_start_level`,
+  `average_surface_endpoint_poles`, `tpcore_average_pressure_poles`) using
+  contiguous chunk reductions for strict CPU parity, and eliminated all 20
+  stack arrays in `prepare_vdiff_double` (`local_size_bytes: 7,696 -> 0 B`).
+  MI210 prepare time dropped **`6.43 -> 1.70 ms/step`** (`3.8x`).
+- **Convection (`convection.cu`):** Added `prepare_convection_columns` pre-pass
+  hoisting column-shared terms (`cloud_base`, `min_active_level`,
+  `has_convection`, reciprocals) so inactive columns exit immediately; kept
+  zero-LDS global registers on HIP (`256` threads) to avoid the `gfx90a` LDS
+  occupancy cliff. MI210 convection at `N=512` `fp64` dropped
+  **`10.40 -> 3.89 ms/step`** (`2.68x`).
+- **TPCORE horizontal fusion & division-free vertical (`tpcore.cu`):** Replaced
+  the 4 full-grid horizontal kernels (`14` full 3-D array passes) with 2 fused
+  row/column streaming kernels (`tpcore_horizontal_zonal_fused` and
+  `tpcore_horizontal_meridional_fused`, `9` passes, zero extra device memory),
+  and precomputed all vertical slope/interpolation weights and `1/delp2` in
+  `tpcore_prepare_vertical_coefficients` for both `float64` and `float32`
+  (`tpcore_vertical` compiles to `64 VGPRs / 0 local` on `gfx90a`). MI210
+  `N=512` `fp64` TPCORE dropped **`51.37 -> 44.62 ms/step`** (`-4.64 ms`
+  horizontal, `-2.09 ms` vertical).
+- **VDIFF hybrid register/LDS + 2-pass flux split (`vdiff.cu`):** Specialized
+  `NLev = 47` into hybrid register/LDS kernels with distinct anti-CSE read
+  pointers (`dry_mass_after`) and `__launch_bounds__(256, 2)` on HIP, plus a
+  2-pass split for `has_flux=True` so zero-flux columns execute the fast
+  no-flux kernel (`(32, 15)` on HIP, `(47, 0)` on CUDA) while nonzero-flux
+  columns run a fallback-free `apply_vdiff_fixed_flux_only` kernel (`local=0`
+  on both backends) guarded by a ~8 us `start_level < MinStartLev` fallback.
+  MI210 `N=512` `fp64` VDIFF dropped **`18.76 -> 8.07 ms`** (no emissions) and
+  **`22.30 -> 10.18 ms`** (`case24` with emissions, `2.19x`).
+- **ObsOperator (`obsoperator.cu`, `obsoperator/config.py`):** Added expired-entry
+  `first_field` skip + `256`-thread HIP launch (`0.273 -> 0.195 ms/step` on
+  MI210 at `N=512`) and fixed `expand_obsoperator_template` so `"mm"` in GPFS
+  paths such as `/mmfs1/...` is not rewritten as minutes.
+
+### Measured GPU performance (`2x2.5`, 47 levels, `float64`)
+
+Full simulation profile (`tools/profile_cuda_run.py`, 36 timed steps after 6
+warm-up steps, 24-tracer residual emissions scaled to `N=256`/`512`, active
+ObsOperator, `bw=64`):
+
+| Stage (`ms/step`) | MI210 Round 2b (`N=512`) | MI210 Final (`N=512`) | MI210 Final (`N=256`) | V100-32GB (`N=512`) | V100-32GB (`N=256`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cuda.transport_tpcore` | `51.37` | **`44.62`** | **`23.01`** | `57.79`* | `29.58`* |
+| `cuda.transport_vdiff` | `22.30` | **`10.18`** | **`6.00`** | **`9.92`** | **`5.46`** |
+| `cuda.transport_convection` | `3.89` | **`3.89`** | **`2.02`** | `5.17` | `2.63` |
+| `kernel.obsoperator` | `0.20` | **`0.20`** | **`0.19`** | **`0.16`** | **`0.14`** |
+| **Total GPU transport** | **`77.57`** | **`58.69`** (`5.38 B/s`) | **`31.03`** (`5.09 B/s`) | **`72.88`** (`4.33 B/s`) | **`37.66`** (`4.19 B/s`) |
+
+*\*V100 profile ran with the reverted `zonal_fallback` split (`+~1.2 ms` at
+`N=512`, `+~0.8 ms` at `N=256`); final single-kernel `tpcore` is ~`56.6 ms` /
+`71.7 ms` total on V100-32GB.*
+
+Step harness (`tools/cuda_transport_step_harness.py` on
+`base_initial_transport_chain_v3`, no emissions, includes device state reset):
+
+| Config | MI210 (`bw=64`) | V100-32GB (`bw=64`) | V100-32GB (`bw=32`) | RTX 4070 Ti SUPER (`bw=32`) |
+| --- | ---: | ---: | ---: | ---: |
+| `N=24` `fp64` | — | — | `6.29 ms` (`2.35 B/s`) | `14.69 ms` (`1.01 B/s`) |
+| `N=64` `fp64` | `8.85 ms` (`4.46 B/s`) | `10.96 ms` (`3.60 B/s`) | `11.50 ms` (`3.43 B/s`) | `35.04 ms` (`1.12 B/s`) |
+| `N=128` `fp64` | `16.36 ms` (`4.82 B/s`) | `20.54 ms` (`3.84 B/s`) | `21.42 ms` (`3.68 B/s`) | `68.51 ms` (`1.15 B/s`) |
+| `N=256` `fp64` | `31.05 ms` (`5.08 B/s`) | `39.45 ms` (`4.00 B/s`) | `41.35 ms` (`3.81 B/s`) | `135.88 ms` (`1.16 B/s`) |
+| `N=512` `fp64` | **`60.57 ms` (`5.21 B/s`)** | **`78.09 ms` (`4.04 B/s`)** | `81.44 ms` (`3.87 B/s`) | — |
+| `N=1024` `fp64` | **`120.17 ms` (`5.25 B/s`)** | — | — | — |
+| `N=256` `fp32` | `16.64 ms` (`9.47 B/s`) | `22.73 ms` (`6.94 B/s`) | `24.07 ms` (`6.55 B/s`) | `20.72 ms` (`7.61 B/s`) |
+| `N=512` `fp32` | **`32.23 ms` (`9.78 B/s`)** | **`44.11 ms` (`7.15 B/s`)** | `46.95 ms` (`6.72 B/s`) | — |
+
+### Rejected GPU experiments (reverted)
+
+- **Full-column `24 KiB` LDS on `gfx90a` (`vdiff`/`convection`):** At 64
+  threads/block (`24 KiB` LDS/wave), `gfx90a`'s `64 KiB` LDS/CU limits occupancy
+  to `2` waves/CU (`0.5` waves/SIMD), regressing both `vdiff` and `convection`
+  by `30-55%`. Solved by zero-LDS `convection` and hybrid register/LDS `vdiff`.
+- **Splitting `tpcore_horizontal_zonal_fused` into fast + polar fallback
+  kernels:** Dropped MI210 VGPRs from `87 -> 67` (still 3 VGPRs above the
+  `64`-VGPR 8-wave/CU cliff), saving only `0.26 ms` on the fast kernel while
+  `zonal_fallback` added `1.52 ms` (`+1.86 ms` net `tpcore` regression at
+  `N=512`).
+- **Block-per-entry `obsoperator.cu`:** Slower on real ObsPack schedules
+  (`0.45 vs 0.29 ms/step`) due to `__syncthreads()` and idle lanes vs SIMT
+  lockstep.
+- **3-D grid for `tpcore_horizontal_cross_interior`** (`-4%` on MI210) and
+  **`while`-loop `wmod`** (`+0.35-0.5 ms` on Ada due to polar Courant
+  divergence).

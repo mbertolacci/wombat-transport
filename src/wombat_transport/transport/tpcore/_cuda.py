@@ -12,23 +12,6 @@ from wombat_transport.cuda.runtime import CudaRuntime
 from wombat_transport.transport.tpcore._plan import TpcorePlan
 
 
-_CUDA_WARP_SIZE = 32
-_DEFAULT_ZONAL_WARPS_PER_BLOCK = 4
-_WIDE_FLOAT32_ZONAL_WARPS_PER_BLOCK = 8
-_WIDE_FLOAT32_TRACER_THRESHOLD = 32
-_ZONAL_SHARED_ARRAYS = 4
-_MAX_LONGITUDES = 144
-
-
-def _zonal_warps_per_block(dtype: np.dtype[Any], tracer_count: int) -> int:
-    if (
-        dtype == np.dtype(np.float32)
-        and tracer_count >= _WIDE_FLOAT32_TRACER_THRESHOLD
-    ):
-        return _WIDE_FLOAT32_ZONAL_WARPS_PER_BLOCK
-    return _DEFAULT_ZONAL_WARPS_PER_BLOCK
-
-
 @dataclass(frozen=True)
 class CudaTpcorePlan:
     delp1: Any
@@ -68,14 +51,14 @@ class CudaTpcoreExecutor:
             cuda_type = "double"
         else:
             raise ValueError("CUDA TPCORE supports only float32 and float64")
-        use_prepared_vertical_coefficients = resolved_dtype == np.dtype(np.float64)
+        use_prepared_vertical_coefficients = True
         expressions = tuple(
             f"{name}<{cuda_type}>"
             for name in (
                 "tpcore_horizontal_poles",
-                "tpcore_horizontal_initialize",
-                "tpcore_horizontal_zonal_warp",
-                "tpcore_horizontal_meridional",
+                "tpcore_horizontal_zonal_fused",
+                "tpcore_horizontal_meridional_fused",
+                "tpcore_horizontal_cross_poles",
                 "tpcore_horizontal_finalize_poles",
                 "tpcore_prepare_vertical_coefficients",
             )
@@ -83,23 +66,22 @@ class CudaTpcoreExecutor:
             "tpcore_vertical"
             f"<{cuda_type}, {str(use_prepared_vertical_coefficients).lower()}>",
         )
-        options = STRICT_CUDA_OPTIONS
-        if resolved_dtype == np.dtype(np.float32):
-            options += ("-DWOMBAT_TPCORE_HOIST_VERTICAL_INDEX=1",)
         module = load_raw_module(
             "tpcore.cu",
             name_expressions=expressions,
-            options=options,
+            options=STRICT_CUDA_OPTIONS,
         )
         self._runtime = runtime
         self._dtype = resolved_dtype
+        self._warp_size = runtime.warp_size
+        self._block_threads = 256 if runtime.backend == "hip" else 128
         self._use_prepared_vertical_coefficients = (
             use_prepared_vertical_coefficients
         )
         self._horizontal_poles = module.get_function(expressions[0])
-        self._horizontal_initialize = module.get_function(expressions[1])
-        self._horizontal_zonal_warp = module.get_function(expressions[2])
-        self._horizontal_meridional = module.get_function(expressions[3])
+        self._horizontal_zonal_fused = module.get_function(expressions[1])
+        self._horizontal_meridional_fused = module.get_function(expressions[2])
+        self._horizontal_cross_poles = module.get_function(expressions[3])
         self._horizontal_finalize_poles = module.get_function(expressions[4])
         self._prepare_vertical_coefficients = module.get_function(expressions[5])
         self._vertical = module.get_function(expressions[6])
@@ -183,18 +165,19 @@ class CudaTpcoreExecutor:
                 dtype=self._dtype,
             )
             self._vertical_boundary_coefficients = self._runtime.empty(
-                (3, nlat, nlon),
+                (4, nlat, nlon),
                 dtype=self._dtype,
             )
 
         scalar_type = self._dtype.type
-        horizontal_work = nlev * tracer_count
-        serial_horizontal_threads = _CUDA_WARP_SIZE
+        threads = self._block_threads
+        horizontal_work = nlev * lane_width
+        serial_horizontal_threads = self._warp_size
         serial_horizontal_blocks = (
             horizontal_work + serial_horizontal_threads - 1
         ) // serial_horizontal_threads
         self._horizontal_poles(
-            (serial_horizontal_blocks,),
+            (serial_horizontal_blocks, nblock),
             (serial_horizontal_threads,),
             (
                 tracer_blocks,
@@ -207,46 +190,16 @@ class CudaTpcoreExecutor:
                 np.int32(lane_width),
             ),
         )
-        initialize_work = nlev * nlat * nlon * tracer_count
-        initialize_threads = 128
-        self._horizontal_initialize(
-            (
-                (initialize_work + initialize_threads - 1)
-                // initialize_threads,
-            ),
-            (initialize_threads,),
+        zonal_work = nlev * nlat * lane_width
+        self._horizontal_zonal_fused(
+            ((zonal_work + threads - 1) // threads, nblock),
+            (threads,),
             (
                 tracer_blocks,
                 output,
                 self._qqu,
                 self._qqv,
                 plan.delp1,
-                plan.ua,
-                plan.va,
-                plan.jn,
-                plan.js,
-                np.int32(tracer_count),
-                np.int32(nlev),
-                np.int32(nlat),
-                np.int32(nlon),
-                np.int32(lane_width),
-            ),
-        )
-        zonal_warps_per_block = _zonal_warps_per_block(
-            self._dtype,
-            tracer_count,
-        )
-        self._horizontal_zonal_warp(
-            (
-                (horizontal_work + zonal_warps_per_block - 1)
-                // zonal_warps_per_block,
-            ),
-            (_CUDA_WARP_SIZE * zonal_warps_per_block,),
-            (
-                tracer_blocks,
-                output,
-                self._qqu,
-                self._qqv,
                 plan.pu,
                 plan.xmass,
                 plan.cx,
@@ -260,27 +213,19 @@ class CudaTpcoreExecutor:
                 np.int32(nlon),
                 np.int32(lane_width),
             ),
-            shared_mem=(
-                zonal_warps_per_block
-                * _ZONAL_SHARED_ARRAYS
-                * _MAX_LONGITUDES
-                * self._dtype.itemsize
-            ),
         )
         meridional_work = horizontal_work * nlon
-        meridional_threads = 128
-        self._horizontal_meridional(
+        self._horizontal_meridional_fused(
+            ((meridional_work + threads - 1) // threads, nblock),
+            (threads,),
             (
-                (meridional_work + meridional_threads - 1)
-                // meridional_threads,
-            ),
-            (meridional_threads,),
-            (
+                tracer_blocks,
                 output,
                 self._qqu,
                 self._qqv,
                 plan.ymass,
                 plan.cy,
+                plan.va,
                 plan.geofac,
                 np.int32(tracer_count),
                 np.int32(nlev),
@@ -289,8 +234,22 @@ class CudaTpcoreExecutor:
                 np.int32(lane_width),
             ),
         )
+        self._horizontal_cross_poles(
+            (serial_horizontal_blocks, nblock),
+            (serial_horizontal_threads,),
+            (
+                tracer_blocks,
+                self._qqu,
+                plan.va,
+                np.int32(tracer_count),
+                np.int32(nlev),
+                np.int32(nlat),
+                np.int32(nlon),
+                np.int32(lane_width),
+            ),
+        )
         self._horizontal_finalize_poles(
-            (serial_horizontal_blocks,),
+            (serial_horizontal_blocks, nblock),
             (serial_horizontal_threads,),
             (
                 output,
@@ -308,15 +267,12 @@ class CudaTpcoreExecutor:
 
         if self._use_prepared_vertical_coefficients:
             coefficient_work = nlev * nlat * nlon
-            coefficient_threads = 128
             self._prepare_vertical_coefficients(
-                (
-                    (coefficient_work + coefficient_threads - 1)
-                    // coefficient_threads,
-                ),
-                (coefficient_threads,),
+                ((coefficient_work + threads - 1) // threads,),
+                (threads,),
                 (
                     plan.delp1,
+                    plan.delp2,
                     *self._vertical_coefficients,
                     *self._vertical_boundary_coefficients,
                     np.int32(nlev),
@@ -329,13 +285,12 @@ class CudaTpcoreExecutor:
                 *self._vertical_boundary_coefficients,
             )
         else:
-            coefficient_arguments = (plan.delp1,) * 9
-        column_work = nlat * nlon * tracer_count
-        column_threads = 128
-        column_blocks = (column_work + column_threads - 1) // column_threads
+            coefficient_arguments = (plan.delp1,) * 10
+        column_work = nlat * nlon * lane_width
+        column_blocks = (column_work + threads - 1) // threads
         self._vertical(
-            (column_blocks,),
-            (column_threads,),
+            (column_blocks, nblock),
+            (threads,),
             (
                 tracer_blocks,
                 output,
