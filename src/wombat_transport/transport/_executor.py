@@ -28,7 +28,8 @@ else:  # pragma: no cover - exercised in environments without numba.
     prange = range
 
 _advect_one_block_serial = tpcore_operator._advect_one_block_serial
-_advect_one_block_spatial = tpcore_operator._advect_one_block_spatial
+_advect_one_block_fast_serial = tpcore_operator._advect_one_block_fast_serial
+_advect_one_block_fast_spatial = tpcore_operator._advect_one_block_fast_spatial
 _apply_vdiff_block_serial = vdiff_operator._apply_vdiff_block_serial
 _apply_vdiff_convect_block_serial = vdiff_operator._apply_vdiff_convect_block_serial
 _apply_vdiff_convect_block_spatial = vdiff_operator._apply_vdiff_convect_block_spatial
@@ -51,7 +52,10 @@ class TransportWorkspace:
     x: tuple[np.ndarray, ...]
     y: tuple[np.ndarray, ...]
     y_spatial: tuple[np.ndarray, ...]
+    y_stream_work_serial: np.ndarray
+    y_stream_work_spatial: np.ndarray
     z: tuple[np.ndarray, ...]
+    z_tiled: tuple[np.ndarray, ...]
     tracer_diffused: np.ndarray
     before_mass: np.ndarray
     after_mass: np.ndarray
@@ -116,7 +120,16 @@ def make_transport_workspace(
         x=tpcore_kernels._make_xtp_numba_workspace(workers, nlat, nlon, lane),
         y=y,
         y_spatial=y_spatial,
+        y_stream_work_serial=np.empty(
+            (workers, 8, max(1, min(nlon, tpcore_kernels._TPCORE_YTP_TILE_SERIAL)), lane),
+            dtype=np.float64,
+        ),
+        y_stream_work_spatial=np.empty(
+            (workers, 8, max(1, min(nlon, tpcore_kernels._TPCORE_YTP_TILE_SPATIAL)), lane),
+            dtype=np.float64,
+        ),
         z=tpcore_kernels._make_fzppm_numba_workspace(workers, nlev, lane),
+        z_tiled=tpcore_kernels._make_fzppm_tiled_workspace(workers, nlev, nlon, lane),
         tracer_diffused=np.empty((workers, nlev, vdiff_tile_lon, lane), dtype=np.float64),
         before_mass=np.empty((workers, vdiff_tile_lon, lane), dtype=np.float64),
         after_mass=np.empty((workers, vdiff_tile_lon, lane), dtype=np.float64),
@@ -246,8 +259,12 @@ def apply_transport(
         workspace.qqu,
         workspace.qqv,
         *workspace.x,
-        *workspace.y,
-        *workspace.z,
+        workspace.y_stream_work_serial,
+        workspace.y[4],
+        workspace.y[5],
+        workspace.y[6],
+        workspace.y[7],
+        *workspace.z_tiled,
         vdiff_plan.cch,
         vdiff_plan.zeh,
         vdiff_plan.termh,
@@ -333,7 +350,7 @@ def _one_block_transport_step_spatial(
     q = tpcore_workspace.state_a[block]
     dq1 = tpcore_workspace.state_b[block]
     setup = tpcore_plan.setup
-    _advect_one_block_spatial(
+    _advect_one_block_fast_spatial(
         q,
         dq1,
         setup.delp1_hpa,
@@ -356,8 +373,12 @@ def _one_block_transport_step_spatial(
         workspace.qqu[block],
         workspace.qqv[block],
         *workspace.x,
-        *workspace.y_spatial,
-        *workspace.z,
+        workspace.y_stream_work_spatial,
+        workspace.y_spatial[4],
+        workspace.y_spatial[5],
+        workspace.y_spatial[6],
+        workspace.y_spatial[7],
+        *workspace.z_tiled,
         False,
     )
     negative_count = _apply_vdiff_convect_block_spatial(
@@ -484,16 +505,16 @@ if njit is not None:
         qqu, qqv, south_flux, north_flux, south_dao2, north_dao2 = tpcore_block_work
         (
             dcx, fx, al_x, ar_x, a6_x, dc_x, qa_x,
-            dcy, al_y, ar_y, a6_y,
-            dpi_z, dc_z, al_z, ar_z, a6_z, dca_z, prev_flux_z,
+            y_work_8x,
+            q_tile_z, dpi_z, dc_z, al_z, ar_z, a6_z, prev_flux_z, col_neg_z,
         ) = tpcore_worker_work
-        _advect_one_block_serial(
+        _advect_one_block_fast_serial(
             q, dq1, delp1, delp2, pu, xmass, ymass, wz,
             normalized_vertical_courant, cx, cy,
             geofac, geofac_pc, ua, va, jn, js, area_1d, fill, qqu, qqv,
             dcx, fx, al_x, ar_x, a6_x, dc_x, qa_x,
-            dcy, al_y, ar_y, a6_y, south_flux, north_flux, south_dao2, north_dao2,
-            dpi_z, dc_z, al_z, ar_z, a6_z, dca_z, prev_flux_z,
+            y_work_8x, south_flux, north_flux, south_dao2, north_dao2,
+            q_tile_z, dpi_z, dc_z, al_z, ar_z, a6_z, prev_flux_z, col_neg_z,
             False,
         )
         (
@@ -551,21 +572,19 @@ if njit is not None:
         a6_x,
         dc_x,
         qa_x,
-        dcy,
-        al_y,
-        ar_y,
-        a6_y,
+        y_work_8x,
         south_flux_y,
         north_flux_y,
         south_dao2_y,
         north_dao2_y,
+        q_tile_z,
         dpi_z,
         dc_z,
         al_z,
         ar_z,
         a6_z,
-        dca_z,
         prev_flux_z,
+        col_neg_z,
         cch,
         zeh,
         termh,
@@ -610,8 +629,8 @@ if njit is not None:
         )
         tpcore_worker_work = (
             dcx, fx, al_x, ar_x, a6_x, dc_x, qa_x,
-            dcy, al_y, ar_y, a6_y,
-            dpi_z, dc_z, al_z, ar_z, a6_z, dca_z, prev_flux_z,
+            y_work_8x,
+            q_tile_z, dpi_z, dc_z, al_z, ar_z, a6_z, prev_flux_z, col_neg_z,
         )
         vdiff_plan = (
             cch, zeh, termh, dry_mass, area_m2, cgs, kvh, potbar,

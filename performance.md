@@ -4448,3 +4448,65 @@ On the worst-case synthetic dense-convection benchmark
 100% active convection columns + dense uniform flux), `N=128` `blocks bw=16`
 reached **`260.8 ms`** (`491 tt/s`, `1.40x` vs `fused`) with `array_equal=true`
 (`max_abs_error=0`) across `serial`, `spatial`, and `blocks`.
+
+## CPU TPCORE Optimizations: Tiled-18 FZPPM + Folded Fill, L1-Streaming YTP, and Fused DAO2 (2026-11-27)
+
+After optimizations 1-3 reduced VDIFF and convection to ~`15%` of total step
+time, stage profiling of `N=512` (`blocks bw=16`, 8 pinned P-cores) attributed
+`790.7 ms` to TPCORE: `fzppm` `195.6 ms` + `qck_fill` `45.8 ms` (`241.3 ms`),
+`ytp` `181.3 ms`, `xtp` `159.2 ms`, `init_dq` `99.6 ms`, `yadv_dao2` `94.9 ms`,
+`xadv_dao2` `89.7 ms`, `cross_terms` `62.8 ms`, and `poles` `4.4 ms`.
+
+### Retained TPCORE optimizations (100% bitwise exact vs baseline)
+
+1. **Tiled-18 unit-stride `fzppm` + folded `qck_fill`**
+   (`src/wombat_transport/transport/tpcore/_kernels.py`,
+   `src/wombat_transport/transport/tpcore/_operator.py`):
+   - Fixed the same `1.68 MB` per-level `k`-stride bug as VDIFF by tiling
+     longitude in strips of `18` (exact divisor of `144` at 2x2.5 and `72` at
+     4x5), reading `q` contiguously once into L2-hot `q_tile[k, t, lane]`, and
+     computing `dca` inline.
+   - Folded `< 0.0` detection and rare-column vertical fill directly into
+     `fzppm`'s contiguous `dq1` update, eliminating the separate `45.8 ms`
+     `qck_fill` full-grid scan when `finalize_output=False`.
+   - Standalone `N=512` `fzppm + qck_fill` dropped from **`229.8 -> 175.4 ms`**
+     (`1.31x`, bitwise exact).
+2. **L1-streaming unit-stride `ytp` with zero `qqv` writes**
+   (`src/wombat_transport/transport/tpcore/_kernels.py`):
+   - Replaced column-strided `18.4 KB`-stride `ytp` (which also wrote and
+     re-read the full `1.68 MB` `qqv` array as temporary flux scratch) with a
+     row-streaming `j`-outer pass over `tile_i` strips (`36` serial, `18`
+     spatial) using an 8-row L1D-resident scratch ring (`~18-35 KB/thread`) and
+     zero `qqv` writes.
+3. **Fused `xadv_dao2` + `yadv_dao2` and streamlined `xtp`**
+   (`src/wombat_transport/transport/tpcore/_kernels.py`):
+   - Merged X and Y DAO2 updates into one pass over `q[k]` preserving the exact
+     `((q + dx) + dy)` evaluation order.
+   - Removed the redundant `dc_row`/`qa_row` copies in `xtp` and folded the
+     `xmass` multiply inline.
+   - Together, L1-streaming `ytp` + fused DAO2 reduced horizontal TPCORE at
+     `N=512` from **`618.6 -> 555.0 ms`** (`-63.5 ms`, `1.11x`, bitwise exact).
+
+### Rejected CPU TPCORE experiments
+
+- **Precomputing 7 vertical `fzppm` 3-D coefficient arrays in `TpcorePlan`:**
+  Although preparation cost only `0.39 ms`, streaming 7 extra 3-D arrays
+  (`~34 MB` > `33 MB` L3) across 8 cores slowed `N=512` tiled `fzppm` from
+  `175.4 ms` to `196.4 ms` (`+21 ms` regression vs recomputing from `delp1`).
+  Same CPU cache-traffic tradeoff previously observed with `1/delp2` precompute.
+- **Fusing `init_dq` into `cross_terms`:** Neutral-to-slightly slower
+  (`568.6` vs `555.0 ms`) because `q[k]` was already warm in L2 after `poles`
+  and writing three simultaneous streams (`dq1`, `qqu`, `qqv`) increased store
+  pressure.
+
+### Cumulative 8-P-core progression (real GEOS-FP step `2014-09-01T00:00Z`, `2x2.5`, 47 lev, `fp64`)
+
+| Case | Baseline (`main`) | Opts 1-3 (`0e56503`) | +Opt 4 (TPCORE) | Cumulative Speedup | Parity |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| `N=24` spatial (zero) | `56.57 ms` (`424 tt/s`) | `51.43 ms` (`467 tt/s`) | **`49.02 ms` (`490 tt/s`)** | **`1.15x` (-13.3%)** | `EXACT` |
+| `N=24` spatial (emis) | `60.99 ms` (`394 tt/s`) | `56.32 ms` (`426 tt/s`) | **`50.01 ms` (`480 tt/s`)** | **`1.22x` (-18.0%)** | `EXACT` |
+| `N=128` blocks16 (zero) | `289.55 ms` (`442 tt/s`) | `244.98 ms` (`523 tt/s`) | **`220.80 ms` (`580 tt/s`)** | **`1.31x` (-23.7%)** | `EXACT` |
+| `N=128` blocks16 (emis) | `302.21 ms` (`424 tt/s`) | `253.21 ms` (`506 tt/s`) | **`227.49 ms` (`563 tt/s`)** | **`1.33x` (-24.7%)** | `EXACT` |
+| `N=512` blocks16 (zero) | `1062.58 ms` (`482 tt/s`) | `921.89 ms` (`555 tt/s`) | **`848.68 ms` (`603 tt/s`)** | **`1.25x` (-20.1%)** | `EXACT` |
+| `N=512` blocks16 (emis) | `1177.86 ms` (`435 tt/s`) | `938.07 ms` (`546 tt/s`) | **`842.02 ms` (`608 tt/s`)** | **`1.40x` (-28.5%)** | `EXACT` |
+| `N=512` blocks16 (dense) | `1174.74 ms` (`436 tt/s`) | `929.17 ms` (`551 tt/s`) | **`872.69 ms` (`587 tt/s`)** | **`1.35x` (-25.7%)** | `EXACT` |
