@@ -154,8 +154,6 @@ if njit is not None:
             thread_id = get_thread_id()
             qc = qc_workspace[thread_id]
             qb_num = qb_num_workspace[thread_id]
-            delq_work = delq_work_workspace[thread_id]
-            current_work = current_work_workspace[thread_id]
             cloud_base = bottom_index
             for level in range(bottom_index, -1, -1):
                 dqrcu_value = 0.0
@@ -174,6 +172,14 @@ if njit is not None:
                     break
 
             mixes_below_base = cloud_base < bottom_index and cmfmc_all[cloud_base + 1, col] > _TINYNUM
+            top_active = nlev
+            for level in range(cloud_base, 0, -1):
+                cmfmc_below = 0.0 if level == bottom_index else cmfmc_all[level + 1, col]
+                if cmfmc_below > _TINYNUM or cmfmc_all[level, col] > _TINYNUM:
+                    top_active = level
+            if top_active == nlev and not mixes_below_base:
+                continue
+
             denominator = 1.0
             mass_below_base = 0.0
             cmfmc_base = 0.0
@@ -214,75 +220,77 @@ if njit is not None:
                         for tracer in range(ntracer):
                             q_all[level, col, tracer] = qc[tracer]
 
-                for level in range(cloud_base, 0, -1):
-                    if level == bottom_index:
-                        cmfmc_below = 0.0
-                    else:
-                        cmfmc_below = cmfmc_all[level + 1, col]
-
-                    if cmfmc_below > _TINYNUM:
-                        cmfmc_current = cmfmc_all[level, col]
-                        cmout = cmfmc_current + dtrain_all[level, col]
-                        entrn = cmout - cmfmc_below
-                        entrains = entrn >= 0.0 and cmout > 0.0
-                        tendency_scale = internal_dt_s / bmass_all[level, col]
-                        area_scale = area_all[col] / dns
-
-                        if entrains:
-                            inv_cmout = 1.0 / cmout
-                            for tracer in range(ntracer):
-                                qc_pres = qc[tracer]
-                                current = q_all[level, col, tracer]
-                                qc_next = (cmfmc_below * qc_pres + entrn * current) * inv_cmout
-
-                                delq = cmfmc_below * qc_pres
-                                temp = -(cmfmc_current * qc_next)
-                                delq += temp
-                                qc[tracer] = qc_next
-
-                                upward = cmfmc_current * q_all[level - 1, col, tracer]
-                                delq += upward
-                                if diagnostics:
-                                    diag_all[level, col, tracer] += (-temp - upward) * area_scale
-                                delq -= cmfmc_below * current
-                                current_work[tracer] = current
-                                delq_work[tracer] = delq * tendency_scale
+                if top_active <= cloud_base:
+                    for level in range(cloud_base, top_active - 1, -1):
+                        if level == bottom_index:
+                            cmfmc_below = 0.0
                         else:
-                            for tracer in range(ntracer):
-                                qc_pres = qc[tracer]
-                                current = q_all[level, col, tracer]
-                                delq = cmfmc_below * qc_pres
-                                temp = -(cmfmc_current * qc_pres)
-                                delq += temp
+                            cmfmc_below = cmfmc_all[level + 1, col]
 
-                                upward = cmfmc_current * q_all[level - 1, col, tracer]
-                                delq += upward
-                                if diagnostics:
-                                    diag_all[level, col, tracer] += (-temp - upward) * area_scale
-                                delq -= cmfmc_below * current
-                                current_work[tracer] = current
-                                delq_work[tracer] = delq * tendency_scale
+                        if cmfmc_below > _TINYNUM:
+                            cmfmc_current = cmfmc_all[level, col]
+                            cmout = cmfmc_current + dtrain_all[level, col]
+                            entrn = cmout - cmfmc_below
+                            entrains = entrn >= 0.0 and cmout > 0.0
+                            tendency_scale = internal_dt_s / bmass_all[level, col]
+                            area_scale = area_all[col] / dns
 
-                        for tracer in range(ntracer):
-                            current = current_work[tracer]
-                            delq = delq_work[tracer]
-                            if current + delq < 0.0:
-                                delq = -current
-                            q_all[level, col, tracer] = current + delq
-                    else:
-                        cmfmc_current = cmfmc_all[level, col]
-                        has_current_flux = cmfmc_current > _TINYNUM
-                        tendency_scale = internal_dt_s / bmass_all[level, col]
-                        for tracer in range(ntracer):
-                            qc[tracer] = q_all[level, col, tracer]
-                            if has_current_flux:
-                                delq = -(cmfmc_current * qc[tracer])
-                                delq += cmfmc_current * q_all[level - 1, col, tracer]
-                                delq *= tendency_scale
-                                current = q_all[level, col, tracer]
-                                if current + delq < 0.0:
-                                    delq = -current
-                                q_all[level, col, tracer] = current + delq
+                            if entrains:
+                                inv_cmout = 1.0 / cmout
+                                for tracer in range(ntracer):
+                                    qc_pres = qc[tracer]
+                                    current = q_all[level, col, tracer]
+                                    qc_next = (cmfmc_below * qc_pres + entrn * current) * inv_cmout
+
+                                    delq = cmfmc_below * qc_pres
+                                    temp = -(cmfmc_current * qc_next)
+                                    delq += temp
+                                    qc[tracer] = qc_next
+
+                                    upward = cmfmc_current * q_all[level - 1, col, tracer]
+                                    delq += upward
+                                    if diagnostics:
+                                        diag_all[level, col, tracer] += (-temp - upward) * area_scale
+                                    delq -= cmfmc_below * current
+                                    delq *= tendency_scale
+                                    if current + delq < 0.0:
+                                        delq = -current
+                                    q_all[level, col, tracer] = current + delq
+                            else:
+                                for tracer in range(ntracer):
+                                    qc_pres = qc[tracer]
+                                    current = q_all[level, col, tracer]
+                                    delq = cmfmc_below * qc_pres
+                                    temp = -(cmfmc_current * qc_pres)
+                                    delq += temp
+
+                                    upward = cmfmc_current * q_all[level - 1, col, tracer]
+                                    delq += upward
+                                    if diagnostics:
+                                        diag_all[level, col, tracer] += (-temp - upward) * area_scale
+                                    delq -= cmfmc_below * current
+                                    delq *= tendency_scale
+                                    if current + delq < 0.0:
+                                        delq = -current
+                                    q_all[level, col, tracer] = current + delq
+                        else:
+                            cmfmc_current = cmfmc_all[level, col]
+                            if cmfmc_current > _TINYNUM:
+                                tendency_scale = internal_dt_s / bmass_all[level, col]
+                                for tracer in range(ntracer):
+                                    current = q_all[level, col, tracer]
+                                    qc[tracer] = current
+                                    delq = -(cmfmc_current * current)
+                                    delq += cmfmc_current * q_all[level - 1, col, tracer]
+                                    delq *= tendency_scale
+                                    if current + delq < 0.0:
+                                        delq = -current
+                                    q_all[level, col, tracer] = current + delq
+                            else:
+                                for tracer in range(ntracer):
+                                    qc[tracer] = q_all[level, col, tracer]
+        _ = delq_work_workspace
+        _ = current_work_workspace
 
     # Keep one operator body while making the production diagnostic contract a
     # compile-time constant for the innermost tracer loops.
@@ -461,9 +469,200 @@ if njit is not None:
         _convect_fullgrid_top_numba_production_impl
     )
     _convect_block_spatial = _convect_fullgrid_top_numba_kernel
+
+    @njit(
+        parallel=True,
+        nogil=True,
+        cache=True,
+        pipeline_class=NoAliasCompiler,
+    )
+    def _prepare_convection_column_plan_kernel(
+        cmfmc: np.ndarray,
+        delp_hpa: np.ndarray,
+        delp_dry: np.ndarray,
+        bmass: np.ndarray,
+        dqrcu: np.ndarray,
+        reevapcn: np.ndarray,
+        reconstruct_conv_precip_flux: bool,
+        internal_dt_s: float,
+        cloud_base_out: np.ndarray,
+        top_active_out: np.ndarray,
+        mixes_out: np.ndarray,
+        mass_below_out: np.ndarray,
+        cmfmc_base_out: np.ndarray,
+        inv_denom_out: np.ndarray,
+        inv_denom_qc_out: np.ndarray,
+    ) -> None:
+        nlev, nlat, nlon = cmfmc.shape
+        bottom_index = nlev - 1
+        for lat in prange(nlat):
+            for lon in range(nlon):
+                cb = bottom_index
+                for level in range(bottom_index, -1, -1):
+                    dqrcu_value = 0.0
+                    if reconstruct_conv_precip_flux:
+                        if level == 0:
+                            dqrcu_value = dqrcu[level, lat, lon] + reevapcn[level, lat, lon]
+                        elif level < bottom_index:
+                            dqrcu_value = dqrcu[level, lat, lon] + (
+                                reevapcn[level, lat, lon] * delp_hpa[level, lat, lon]
+                                - reevapcn[level - 1, lat, lon] * delp_hpa[level - 1, lat, lon]
+                            ) / delp_hpa[level, lat, lon]
+                    else:
+                        dqrcu_value = dqrcu[level, lat, lon]
+                    if dqrcu_value > 0.0:
+                        cb = level
+                        break
+                cloud_base_out[lat, lon] = cb
+                mixes = cb < bottom_index and cmfmc[cb + 1, lat, lon] > _TINYNUM
+                mixes_out[lat, lon] = mixes
+                if mixes:
+                    denominator = 0.0
+                    mass_below = 0.0
+                    for level in range(cb + 1, nlev):
+                        denominator += delp_dry[level, lat, lon]
+                        mass_below += bmass[level, lat, lon]
+                    if denominator <= 0.0:
+                        denominator = 1.0
+                    cb_flux = cmfmc[cb + 1, lat, lon]
+                    mass_below_out[lat, lon] = mass_below
+                    cmfmc_base_out[lat, lon] = cb_flux
+                    inv_denom_out[lat, lon] = 1.0 / denominator
+                    inv_denom_qc_out[lat, lon] = 1.0 / (mass_below + cb_flux * internal_dt_s)
+                else:
+                    mass_below_out[lat, lon] = 0.0
+                    cmfmc_base_out[lat, lon] = 0.0
+                    inv_denom_out[lat, lon] = 1.0
+                    inv_denom_qc_out[lat, lon] = 1.0
+
+                top_active = nlev
+                for level in range(cb, 0, -1):
+                    cmfmc_below = 0.0 if level == bottom_index else cmfmc[level + 1, lat, lon]
+                    if cmfmc_below > _TINYNUM or cmfmc[level, lat, lon] > _TINYNUM:
+                        top_active = level
+                if top_active == nlev and not mixes:
+                    top_active_out[lat, lon] = -1
+                else:
+                    top_active_out[lat, lon] = top_active
+
+    @njit(
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
+    def _convect_tile_in_place(
+        td: np.ndarray,
+        lat: int,
+        lon0: int,
+        tlen: int,
+        cmfmc: np.ndarray,
+        dtrain: np.ndarray,
+        delp_dry: np.ndarray,
+        bmass: np.ndarray,
+        cloud_base_arr: np.ndarray,
+        top_active_arr: np.ndarray,
+        mixes_arr: np.ndarray,
+        mass_below_arr: np.ndarray,
+        cmfmc_base_arr: np.ndarray,
+        inv_denom_arr: np.ndarray,
+        inv_denom_qc_arr: np.ndarray,
+        internal_steps: int,
+        internal_dt_s: float,
+        qc: np.ndarray,
+        qb_num: np.ndarray,
+    ) -> None:
+        nlev = td.shape[0]
+        nlane = td.shape[2]
+        bottom_index = nlev - 1
+        for t in range(tlen):
+            lon = lon0 + t
+            top_active = top_active_arr[lat, lon]
+            if top_active < 0:
+                continue
+            cb = cloud_base_arr[lat, lon]
+            mixes = mixes_arr[lat, lon]
+            mass_below = mass_below_arr[lat, lon]
+            cmfmc_base = cmfmc_base_arr[lat, lon]
+            inv_denom = inv_denom_arr[lat, lon]
+            inv_denom_qc = inv_denom_qc_arr[lat, lon]
+
+            for _step in range(internal_steps):
+                for lane in range(nlane):
+                    qc[lane] = td[cb, t, lane]
+
+                if mixes:
+                    for lane in range(nlane):
+                        qb_num[lane] = 0.0
+                    for level in range(cb + 1, nlev):
+                        dd = delp_dry[level, lat, lon]
+                        for lane in range(nlane):
+                            qb_num[lane] += td[level, t, lane] * dd
+                    for lane in range(nlane):
+                        qb = qb_num[lane] * inv_denom
+                        qc[lane] = (
+                            mass_below * qb
+                            + cmfmc_base * td[cb, t, lane] * internal_dt_s
+                        ) * inv_denom_qc
+                    for level in range(cb + 1, nlev):
+                        for lane in range(nlane):
+                            td[level, t, lane] = qc[lane]
+
+                if top_active <= cb:
+                    for level in range(cb, top_active - 1, -1):
+                        cmfmc_below = 0.0 if level == bottom_index else cmfmc[level + 1, lat, lon]
+                        if cmfmc_below > _TINYNUM:
+                            cmfmc_current = cmfmc[level, lat, lon]
+                            cmout = cmfmc_current + dtrain[level, lat, lon]
+                            entrn = cmout - cmfmc_below
+                            tendency_scale = internal_dt_s / bmass[level, lat, lon]
+                            if entrn >= 0.0 and cmout > 0.0:
+                                inv_cmout = 1.0 / cmout
+                                for lane in range(nlane):
+                                    qc_pres = qc[lane]
+                                    current = td[level, t, lane]
+                                    qc_next = (cmfmc_below * qc_pres + entrn * current) * inv_cmout
+                                    delq = cmfmc_below * qc_pres
+                                    delq += -(cmfmc_current * qc_next)
+                                    qc[lane] = qc_next
+                                    delq += cmfmc_current * td[level - 1, t, lane]
+                                    delq -= cmfmc_below * current
+                                    delq *= tendency_scale
+                                    if current + delq < 0.0:
+                                        delq = -current
+                                    td[level, t, lane] = current + delq
+                            else:
+                                for lane in range(nlane):
+                                    qc_pres = qc[lane]
+                                    current = td[level, t, lane]
+                                    delq = cmfmc_below * qc_pres
+                                    delq += -(cmfmc_current * qc_pres)
+                                    delq += cmfmc_current * td[level - 1, t, lane]
+                                    delq -= cmfmc_below * current
+                                    delq *= tendency_scale
+                                    if current + delq < 0.0:
+                                        delq = -current
+                                    td[level, t, lane] = current + delq
+                        else:
+                            cmfmc_current = cmfmc[level, lat, lon]
+                            if cmfmc_current > _TINYNUM:
+                                tendency_scale = internal_dt_s / bmass[level, lat, lon]
+                                for lane in range(nlane):
+                                    current = td[level, t, lane]
+                                    qc[lane] = current
+                                    delq = -(cmfmc_current * current)
+                                    delq += cmfmc_current * td[level - 1, t, lane]
+                                    delq *= tendency_scale
+                                    if current + delq < 0.0:
+                                        delq = -current
+                                    td[level, t, lane] = current + delq
+                            else:
+                                for lane in range(nlane):
+                                    qc[lane] = td[level, t, lane]
 else:
     _convect_block_serial = None
     _convect_block_spatial = None
+    _prepare_convection_column_plan_kernel = None
+    _convect_tile_in_place = None
 
 
 @wraps(_reference.run_cloud_convection_one_step)

@@ -4367,3 +4367,146 @@ Step harness (`tools/cuda_transport_step_harness.py` on
 - **3-D grid for `tpcore_horizontal_cross_interior`** (`-4%` on MI210) and
   **`while`-loop `wmod`** (`+0.35-0.5 ms` on Ada due to polar Courant
   divergence).
+
+## CPU Transport Optimizations: `NoAliasCompiler`, Tiled-36 VDIFF, and L2-Fused `VDIFF -> Convection` (2026-11-27)
+
+Following the GPU optimization campaign, three direct CPU-side ports and bug
+fixes were implemented and verified on the local Intel i7-14700KF (`8` pinned
+physical P-cores `0,2,4,6,8,10,12,14`, `2x2.5`, `47` levels, `float64`, clean
+`NUMBA_CACHE_DIR`):
+
+### Retained optimizations (all 100% bitwise exact vs baseline)
+
+1. **`NoAliasCompiler` on TPCORE block-mode and remaining spatial leaves**
+   (`src/wombat_transport/transport/tpcore/_operator.py`,
+   `src/wombat_transport/transport/tpcore/_kernels.py`):
+   - Recompiling `.py_func` into the block-mode serial leaves (`_xtp_serial`,
+     `_ytp_serial`, `_fzppm_serial`, cross-terms, DAO2, poles, init, finalize)
+     previously dropped `pipeline_class=NoAliasCompiler`, preventing LLVM from
+     freely vectorizing inner tracer-lane stores in block mode (`N=128`/`512`).
+   - Restoring `NoAliasCompiler` across all 9 block-mode serial leaves and the
+     remaining 6 disjoint spatial leaves delivered `-6.0%` to `-11.5%` on block
+     mode immediately (`N=128`: `289.6 -> 259.3 ms`; `N=512` zero-flux:
+     `1062.6 -> 998.9 ms`, `512.5 tt/s`).
+2. **Tiled-36 unit-stride CPU VDIFF without `qmx`**
+   (`src/wombat_transport/transport/pbl/_operator.py`,
+   `src/wombat_transport/transport/_executor.py`):
+   - Replaced the strided `(nlon=144, nlev=47, lane)` `tracer_diffused` + `qmx`
+     buffers (`1.73 MB/thread`) with unit-stride `(nlev, tile=36, lane)`
+     scratch (`216 KB/thread` at `lane=16`, private L2-resident, exact divisor
+     of both `nlon=144` at 2x2.5 and `nlon=72` at 4x5).
+   - Eliminated `qmx` via single-pass `tracer_in` reads and `1/delp2`
+     conversions (`1x` instead of `3x`), an optimistic rare-adjust fallback, and
+     per-tile zero-flux skip.
+   - Standalone `N=512` VDIFF tile sweep (`blocks`, `bw=16`, 8 P-cores, median):
+
+     | `tile_lon` | Zero-flux ms | Residual emis ms | Dense flux ms |
+     | ---: | ---: | ---: | ---: |
+     | `1` | `186.84` | `234.59` | `257.95` |
+     | `4` | `158.36` | `189.25` | `197.11` |
+     | `8` | `134.85` | `160.76` | `165.70` |
+     | `16` | `121.75` | `150.19` | `152.37` |
+     | **`36`** | **`114.79`** | **`129.77`** | **`130.35`** |
+     | `144` | `120.67` | `131.21` | `128.82` |
+
+     `tile=1` regressed zero-flux because stepping `lev` inside `lon` jumps
+     `1.68 MB` per level across 47 virtual pages (TLB misses and broken stream
+     prefetching). `tile=36` keeps `lev` outer with `4.6 KB` contiguous DRAM
+     bursts while staying comfortably inside private L2 (`216 KB`).
+3. **2-D convection column pre-pass + L2-fused `VDIFF -> Convection`**
+   (`src/wombat_transport/transport/convection/_operator.py`,
+   `src/wombat_transport/transport/pbl/_operator.py`,
+   `src/wombat_transport/transport/_executor.py`):
+   - Added a parallel 2-D `(nlat, nlon)` convection column pre-pass computing
+     `cloud_base`, `top_active` (upper cutoff above which `cmfmc <= TINYNUM`),
+     and below-base mixing reciprocals once per step (`~0.12-0.68 ms`), plus
+     single-loop tracer updates removing `current_work`/`delq_work` staging. On
+     real GEOS-FP `2014-09-01T00:00Z` forcing, only `25.7%` of `(lev, col)`
+     pairs are active (`9650/13104` active columns), speeding up standalone
+     `N=512` convection by **`2.35x`** (`75.71 -> 32.20 ms`, bitwise exact).
+   - Fused `_convect_tile_in_place` directly onto VDIFF's L2-hot
+     `td[nlev, tile, lane]` buffer before writing `tracer_out` once, removing
+     the full-3D DRAM roundtrip between VDIFF and convection and dropping the
+     unnecessary 3-D contiguous copies of `delp_hpa`, `dqrcu`, and `reevapcn`.
+
+### Pinned 8-P-core progression (real GEOS-FP step `2014-09-01T00:00Z`, `2x2.5`, 47 lev, `fp64`)
+
+Median of 7 repetitions after 2 warm-ups, physical P-cores `0,2,4,6,8,10,12,14`:
+
+| Case | Baseline | +`NoAlias` | +Tiled-36 VDIFF | +Fused Conv | Speedup | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `N=24` spatial (zero) | `56.57 ms` (`424 tt/s`) | `56.49 ms` | `53.97 ms` | **`51.43 ms` (`467 tt/s`)** | **`1.10x` (-9.1%)** | `EXACT` |
+| `N=24` spatial (emis) | `60.99 ms` (`394 tt/s`) | `60.75 ms` | `55.05 ms` | **`56.32 ms` (`426 tt/s`)** | **`1.08x` (-7.7%)** | `EXACT` |
+| `N=128` blocks16 (zero) | `289.55 ms` (`442 tt/s`) | `259.27 ms` | `258.07 ms` | **`244.98 ms` (`523 tt/s`)** | **`1.18x` (-15.4%)** | `EXACT` |
+| `N=128` blocks16 (emis) | `302.21 ms` (`424 tt/s`) | `267.48 ms` | `260.81 ms` | **`253.21 ms` (`506 tt/s`)** | **`1.19x` (-16.2%)** | `EXACT` |
+| `N=512` blocks16 (zero) | `1062.58 ms` (`482 tt/s`) | `998.93 ms` | `973.26 ms` | **`921.89 ms` (`555 tt/s`)** | **`1.15x` (-13.2%)** | `EXACT` |
+| `N=512` blocks16 (emis) | `1177.86 ms` (`435 tt/s`) | `1077.66 ms` | `1006.07 ms` | **`938.07 ms` (`546 tt/s`)** | **`1.26x` (-20.4%)** | `EXACT` |
+| `N=512` blocks16 (dense) | `1174.74 ms` (`436 tt/s`) | `1072.12 ms` | `1005.67 ms` | **`929.17 ms` (`551 tt/s`)** | **`1.26x` (-20.9%)** | `EXACT` |
+
+On the worst-case synthetic dense-convection benchmark
+(`tools/benchmark_transport_blocks.py --include-convection --surface-flux-kg-m2-s 1e-9`,
+100% active convection columns + dense uniform flux), `N=128` `blocks bw=16`
+reached **`260.8 ms`** (`491 tt/s`, `1.40x` vs `fused`) with `array_equal=true`
+(`max_abs_error=0`) across `serial`, `spatial`, and `blocks`.
+
+## CPU TPCORE Optimizations: Tiled-18 FZPPM + Folded Fill, L1-Streaming YTP, and Fused DAO2 (2026-11-27)
+
+After optimizations 1-3 reduced VDIFF and convection to ~`15%` of total step
+time, stage profiling of `N=512` (`blocks bw=16`, 8 pinned P-cores) attributed
+`790.7 ms` to TPCORE: `fzppm` `195.6 ms` + `qck_fill` `45.8 ms` (`241.3 ms`),
+`ytp` `181.3 ms`, `xtp` `159.2 ms`, `init_dq` `99.6 ms`, `yadv_dao2` `94.9 ms`,
+`xadv_dao2` `89.7 ms`, `cross_terms` `62.8 ms`, and `poles` `4.4 ms`.
+
+### Retained TPCORE optimizations (100% bitwise exact vs baseline)
+
+1. **Tiled-18 unit-stride `fzppm` + folded `qck_fill`**
+   (`src/wombat_transport/transport/tpcore/_kernels.py`,
+   `src/wombat_transport/transport/tpcore/_operator.py`):
+   - Fixed the same `1.68 MB` per-level `k`-stride bug as VDIFF by tiling
+     longitude in strips of `18` (exact divisor of `144` at 2x2.5 and `72` at
+     4x5), reading `q` contiguously once into L2-hot `q_tile[k, t, lane]`, and
+     computing `dca` inline.
+   - Folded `< 0.0` detection and rare-column vertical fill directly into
+     `fzppm`'s contiguous `dq1` update, eliminating the separate `45.8 ms`
+     `qck_fill` full-grid scan when `finalize_output=False`.
+   - Standalone `N=512` `fzppm + qck_fill` dropped from **`229.8 -> 175.4 ms`**
+     (`1.31x`, bitwise exact).
+2. **L1-streaming unit-stride `ytp` with zero `qqv` writes**
+   (`src/wombat_transport/transport/tpcore/_kernels.py`):
+   - Replaced column-strided `18.4 KB`-stride `ytp` (which also wrote and
+     re-read the full `1.68 MB` `qqv` array as temporary flux scratch) with a
+     row-streaming `j`-outer pass over `tile_i` strips (`36` serial, `18`
+     spatial) using an 8-row L1D-resident scratch ring (`~18-35 KB/thread`) and
+     zero `qqv` writes.
+3. **Fused `xadv_dao2` + `yadv_dao2` and streamlined `xtp`**
+   (`src/wombat_transport/transport/tpcore/_kernels.py`):
+   - Merged X and Y DAO2 updates into one pass over `q[k]` preserving the exact
+     `((q + dx) + dy)` evaluation order.
+   - Removed the redundant `dc_row`/`qa_row` copies in `xtp` and folded the
+     `xmass` multiply inline.
+   - Together, L1-streaming `ytp` + fused DAO2 reduced horizontal TPCORE at
+     `N=512` from **`618.6 -> 555.0 ms`** (`-63.5 ms`, `1.11x`, bitwise exact).
+
+### Rejected CPU TPCORE experiments
+
+- **Precomputing 7 vertical `fzppm` 3-D coefficient arrays in `TpcorePlan`:**
+  Although preparation cost only `0.39 ms`, streaming 7 extra 3-D arrays
+  (`~34 MB` > `33 MB` L3) across 8 cores slowed `N=512` tiled `fzppm` from
+  `175.4 ms` to `196.4 ms` (`+21 ms` regression vs recomputing from `delp1`).
+  Same CPU cache-traffic tradeoff previously observed with `1/delp2` precompute.
+- **Fusing `init_dq` into `cross_terms`:** Neutral-to-slightly slower
+  (`568.6` vs `555.0 ms`) because `q[k]` was already warm in L2 after `poles`
+  and writing three simultaneous streams (`dq1`, `qqu`, `qqv`) increased store
+  pressure.
+
+### Cumulative 8-P-core progression (real GEOS-FP step `2014-09-01T00:00Z`, `2x2.5`, 47 lev, `fp64`)
+
+| Case | Baseline (`main`) | Opts 1-3 (`0e56503`) | +Opt 4 (TPCORE) | Cumulative Speedup | Parity |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| `N=24` spatial (zero) | `56.57 ms` (`424 tt/s`) | `51.43 ms` (`467 tt/s`) | **`49.02 ms` (`490 tt/s`)** | **`1.15x` (-13.3%)** | `EXACT` |
+| `N=24` spatial (emis) | `60.99 ms` (`394 tt/s`) | `56.32 ms` (`426 tt/s`) | **`50.01 ms` (`480 tt/s`)** | **`1.22x` (-18.0%)** | `EXACT` |
+| `N=128` blocks16 (zero) | `289.55 ms` (`442 tt/s`) | `244.98 ms` (`523 tt/s`) | **`220.80 ms` (`580 tt/s`)** | **`1.31x` (-23.7%)** | `EXACT` |
+| `N=128` blocks16 (emis) | `302.21 ms` (`424 tt/s`) | `253.21 ms` (`506 tt/s`) | **`227.49 ms` (`563 tt/s`)** | **`1.33x` (-24.7%)** | `EXACT` |
+| `N=512` blocks16 (zero) | `1062.58 ms` (`482 tt/s`) | `921.89 ms` (`555 tt/s`) | **`848.68 ms` (`603 tt/s`)** | **`1.25x` (-20.1%)** | `EXACT` |
+| `N=512` blocks16 (emis) | `1177.86 ms` (`435 tt/s`) | `938.07 ms` (`546 tt/s`) | **`842.02 ms` (`608 tt/s`)** | **`1.40x` (-28.5%)** | `EXACT` |
+| `N=512` blocks16 (dense) | `1174.74 ms` (`436 tt/s`) | `929.17 ms` (`551 tt/s`) | **`872.69 ms` (`587 tt/s`)** | **`1.35x` (-25.7%)** | `EXACT` |

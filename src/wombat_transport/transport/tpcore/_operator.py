@@ -7,6 +7,7 @@ from functools import wraps
 
 import numpy as np
 
+from wombat_transport.transport.numba_control import NoAliasCompiler
 from wombat_transport.transport.tpcore import _kernels as nb
 from wombat_transport.transport.tpcore import _reference
 
@@ -143,17 +144,42 @@ if njit is not None:
     # Recompile the existing leaf implementations without their internal
     # parallel regions.  This keeps arithmetic identical while assigning
     # concurrency exclusively to independent tracer blocks.
-    _average_const_poles_serial = njit(nogil=True)(nb._average_const_poles_batch_numba_kernel.py_func)
-    _init_dq_mass_serial = njit(nogil=True)(nb._init_dq_mass_numba_kernel.py_func)
-    _calc_cross_terms_serial = njit(nogil=True)(nb._calc_advec_cross_terms_batch_numba_kernel.py_func)
-    _xadv_dao2_apply_serial = njit(nogil=True)(nb._xadv_dao2_apply_batch_numba_kernel.py_func)
-    _yadv_dao2_apply_serial = njit(nogil=True)(nb._yadv_dao2_apply_batch_numba_kernel.py_func)
-    _xtp_serial = njit(nogil=True)(nb._xtp_batch_numba_kernel.py_func)
-    _ytp_serial = njit(nogil=True)(nb._ytp_batch_numba_kernel.py_func)
-    _fzppm_serial = njit(nogil=True, fastmath={"contract"})(nb._fzppm_batch_numba_kernel.py_func)
-    _advect_one_block_spatial = nb._advect_tracers_fused_numba_kernel
+    _average_const_poles_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._average_const_poles_batch_numba_kernel.py_func)
+    _init_dq_mass_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._init_dq_mass_numba_kernel.py_func)
+    _calc_cross_terms_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._calc_advec_cross_terms_batch_numba_kernel.py_func)
+    _xadv_dao2_apply_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._xadv_dao2_apply_batch_numba_kernel.py_func)
+    _yadv_dao2_apply_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._yadv_dao2_apply_batch_numba_kernel.py_func)
+    _xtp_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._xtp_batch_numba_kernel.py_func)
+    _ytp_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._ytp_batch_numba_kernel.py_func)
+    _fzppm_serial = njit(
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
+    )(nb._fzppm_batch_numba_kernel.py_func)
+    _xyadv_dao2_apply_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._xyadv_dao2_apply_batch_numba_kernel.py_func)
+    _ytp_streaming_serial = njit(
+        nogil=True, pipeline_class=NoAliasCompiler
+    )(nb._ytp_streaming_batch_numba_kernel.py_func)
+    _fzppm_tiled_serial = njit(
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
+    )(nb._fzppm_tiled_batch_numba_kernel.py_func)
+    _advect_one_block_fast_spatial = nb._advect_tracers_fast_numba_kernel
 
-    @njit(nogil=True)
+    @njit(nogil=True, pipeline_class=NoAliasCompiler)
     def _qck_finalize_columns_serial(
         dq1: np.ndarray,
         delp2: np.ndarray,
@@ -286,9 +312,110 @@ if njit is not None:
         )
         _qck_finalize_columns_serial(dq1, delp2, fill, finalize_output)
 
+    @njit(nogil=True)
+    def _advect_one_block_fast_serial(
+        q: np.ndarray,
+        dq1: np.ndarray,
+        delp1: np.ndarray,
+        delp2: np.ndarray,
+        pu: np.ndarray,
+        xmass: np.ndarray,
+        ymass: np.ndarray,
+        wz: np.ndarray,
+        normalized_vertical_courant: np.ndarray,
+        cx: np.ndarray,
+        cy: np.ndarray,
+        geofac: np.ndarray,
+        geofac_pc: float,
+        ua: np.ndarray,
+        va: np.ndarray,
+        jn: np.ndarray,
+        js: np.ndarray,
+        area_1d: np.ndarray,
+        fill: bool,
+        qqu: np.ndarray,
+        qqv: np.ndarray,
+        dcx: np.ndarray,
+        fx: np.ndarray,
+        al_x: np.ndarray,
+        ar_x: np.ndarray,
+        a6_x: np.ndarray,
+        dc_x: np.ndarray,
+        qa_x: np.ndarray,
+        y_work_8x: np.ndarray,
+        south_flux_y: np.ndarray,
+        north_flux_y: np.ndarray,
+        south_dao2_y: np.ndarray,
+        north_dao2_y: np.ndarray,
+        q_tile_z: np.ndarray,
+        dpi_z: np.ndarray,
+        dc_z: np.ndarray,
+        al_z: np.ndarray,
+        ar_z: np.ndarray,
+        a6_z: np.ndarray,
+        prev_flux_z: np.ndarray,
+        col_neg_z: np.ndarray,
+        finalize_output: bool,
+    ) -> None:
+        for level in range(q.shape[0]):
+            _average_const_poles_serial(q[level], delp1[level], area_1d)
+            _init_dq_mass_serial(q[level], dq1[level], delp1[level])
+            _calc_cross_terms_serial(
+                q[level], ua[level], va[level], int(jn[level]), int(js[level]), qqu, qqv
+            )
+            _xyadv_dao2_apply_serial(
+                q[level], qqu, qqv, ua[level], va[level], south_dao2_y, north_dao2_y
+            )
+            _xtp_serial(
+                dq1[level],
+                qqv,
+                pu[level],
+                cx[level],
+                xmass[level],
+                int(jn[level]),
+                int(js[level]),
+                dcx,
+                fx,
+                al_x,
+                ar_x,
+                a6_x,
+                dc_x,
+                qa_x,
+            )
+            _ytp_streaming_serial(
+                dq1[level],
+                qqu,
+                cy[level],
+                ymass[level],
+                geofac,
+                geofac_pc,
+                y_work_8x,
+                south_flux_y,
+                north_flux_y,
+            )
+        _fzppm_tiled_serial(
+            delp1,
+            wz,
+            normalized_vertical_courant,
+            dq1,
+            q,
+            fill,
+            q_tile_z,
+            dpi_z,
+            dc_z,
+            al_z,
+            ar_z,
+            a6_z,
+            prev_flux_z,
+            col_neg_z,
+        )
+        if finalize_output:
+            _qck_finalize_columns_serial(dq1, delp2, False, True)
+
 else:
     _advect_one_block_serial = None
-    _advect_one_block_spatial = None
+    _advect_one_block_fast_serial = None
+    _advect_one_block_fast_spatial = None
 
 
 @wraps(_reference.run_tpcore_one_step)
