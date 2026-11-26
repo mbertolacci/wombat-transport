@@ -4240,3 +4240,34 @@ already-rejected fusion microbenchmark had used logical CPUs `0-7`, which are
 SMT siblings on four physical P-cores. They are excluded from the results
 above. The retained frontier manifests and the matched runs above use the
 explicit eight-physical-core list.
+
+## P-core SMT follow-up (2026-07-25)
+
+SMT was tested explicitly at the important 512-tracer block frontier on the
+local i7-14700KF. The physical-core case used eight workers pinned to
+`0,2,4,6,8,10,12,14`; the SMT case used 16 workers pinned to all P-core logical
+CPUs `0-15`. Both used block width 16, three warm-ups, and ten measured
+transport iterations.
+
+| P-core topology | Best s/step | Median s/step | Mean s/step | Median tracer-steps/s |
+| --- | ---: | ---: | ---: | ---: |
+| 8 physical workers | 1.104296 | 1.179859 | 1.171754 | 434.0 |
+| 16 SMT workers | 1.309828 | 1.313359 | 1.313654 | 389.8 |
+
+SMT was 12.1% slower by mean transport time and reduced median throughput by
+10.2%. Other 16-logical-CPU process/thread factorizations were slower still.
+
+Two reverse-order matched pairs then ran the 512-tracer residual workflow for
+six hours with normal HISTORY and ObsOperator handling:
+
+| P-core topology | Mean total s | Mean transport s | Mean HISTORY accumulation s |
+| --- | ---: | ---: | ---: |
+| 8 physical workers | 64.740 | 43.756 | 4.984 |
+| 16 SMT workers | 72.066 | 50.871 | 4.907 |
+
+The end-to-end SMT configuration was 11.3% slower, driven by a 16.3% transport
+regression. HISTORY accumulation was effectively neutral. All four generated
+SpeciesConc files were byte-identical. P-core SMT is therefore rejected for the
+single-process latency target; continue to use one worker per physical P-core.
+Raw ignored results are under
+`benchmark-results/smt-pcore-512-20260725/`.
