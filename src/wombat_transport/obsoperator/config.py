@@ -3,9 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+import re
 from typing import Any
 
 from wombat_transport.output import OutputCompressionConfig, parse_output_storage
+
+_OBS_TEMPLATE_RUN_RE = re.compile(
+    r"(?<![A-Za-z])(?:YYYY|MM|DD|hh|mm|ss)+(?:T(?:hh|mm|ss)+)?(?=(?:[zZ])?(?![A-Za-z]))"
+)
 
 
 @dataclass(frozen=True)
@@ -58,15 +63,18 @@ def parse_obsoperator_config(outputs: dict[str, Any]) -> ObsOperatorConfig:
 
 
 def expand_obsoperator_template(template: str, timestamp: datetime) -> str:
-    return (
-        str(template)
-        .replace("YYYY", f"{timestamp.year:04d}")
-        .replace("MM", f"{timestamp.month:02d}")
-        .replace("DD", f"{timestamp.day:02d}")
-        .replace("hh", f"{timestamp.hour:02d}")
-        .replace("mm", f"{timestamp.minute:02d}")
-        .replace("ss", f"{timestamp.second:02d}")
-    )
+    def _replace_run(match: re.Match[str]) -> str:
+        return (
+            match.group(0)
+            .replace("YYYY", f"{timestamp.year:04d}")
+            .replace("MM", f"{timestamp.month:02d}")
+            .replace("DD", f"{timestamp.day:02d}")
+            .replace("hh", f"{timestamp.hour:02d}")
+            .replace("mm", f"{timestamp.minute:02d}")
+            .replace("ss", f"{timestamp.second:02d}")
+        )
+
+    return _OBS_TEMPLATE_RUN_RE.sub(_replace_run, str(template))
 
 def _resolve_template_path(root: Path, template: str | None, timestamp: datetime) -> Path:
     if template is None:

@@ -59,6 +59,10 @@ def test_obsoperator_config_and_date_template():
     assert expand_obsoperator_template(config.output_file or "", datetime(2014, 9, 2, 3, 4, 5)) == (
         "out-20140902_030405.nc4"
     )
+    assert expand_obsoperator_template(
+        "/mmfs1/data/emissions/summer/YYYY/MM/GEOSChem.ObsOperator.YYYYMMDD_hhmmz.nc4",
+        datetime(2014, 9, 2, 3, 4, 5),
+    ) == "/mmfs1/data/emissions/summer/2014/09/GEOSChem.ObsOperator.20140902_0304z.nc4"
 
     with pytest.raises(KeyError, match="input_file"):
         parse_obsoperator_config(
