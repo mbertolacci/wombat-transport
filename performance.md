@@ -4510,3 +4510,49 @@ time, stage profiling of `N=512` (`blocks bw=16`, 8 pinned P-cores) attributed
 | `N=512` blocks16 (zero) | `1062.58 ms` (`482 tt/s`) | `921.89 ms` (`555 tt/s`) | **`848.68 ms` (`603 tt/s`)** | **`1.25x` (-20.1%)** | `EXACT` |
 | `N=512` blocks16 (emis) | `1177.86 ms` (`435 tt/s`) | `938.07 ms` (`546 tt/s`) | **`842.02 ms` (`608 tt/s`)** | **`1.40x` (-28.5%)** | `EXACT` |
 | `N=512` blocks16 (dense) | `1174.74 ms` (`436 tt/s`) | `929.17 ms` (`551 tt/s`) | **`872.69 ms` (`587 tt/s`)** | **`1.35x` (-25.7%)** | `EXACT` |
+
+## CPU TPCORE `qqv`-Free 3-Pass Horizontal Fusion and Block-Width Sweep (2026-11-27)
+
+### Block-width re-sweep before `qqv`-free fusion (`4df9b4a`)
+
+Re-sweeping `bw = 4, 8, 12, 16, 32` on 8 pinned P-cores after Experiment 4
+showed `bw=8` beating `bw=16` across the board (`N=128` emis: `203.8` vs
+`227.8 ms`; `N=512` emis: `812.3` vs `883.1 ms`) because `bw=16`'s four 2-D
+horizontal arrays (`q[k]`, `dq1[k]`, `qqu`, `qqv` = `53.8 MB` across 8 cores)
+exceeded the 33 MB L3 cache while `bw=8` (`26.9 MB`) fit inside L3.
+
+### `qqv`-free 3-pass horizontal TPCORE (`src/wombat_transport/transport/tpcore/_operator.py`)
+
+Eliminated the `1.68 MB` per-block 2-D `qqv` materialization in block/serial
+mode (`_calc_qqu_only_serial` + `_fused_qqv_row_xtp_dao2_serial`):
+- **Pass 1:** Compute only `qqu` (and polar `dq1` initialization) from `q[k]`.
+- **Pass 2:** Scan `va[k]` for exact maximum vertical-stencil back-lag
+  (`max_back`, typically `1` row on GEOS-FP); stream `qqv_row` in an `18.4 KB`
+  L1D row buffer (`bw=16`), immediately run `xtp` fusing `dq1 = q * delp1 + (fx_i - fx_{i+1})`,
+  and apply `((q + dx) + dy)` into a tiny `lag`-row ring buffer (`~37 KB` in
+  L1D) flushed back to `q[k]` once safe (falling back automatically to the 2-D
+  `qqv` path if `lag > 8`).
+- **Pass 3:** L1-streaming `ytp` over `qqu` updating `dq1[k]`.
+
+This cut horizontal 2-D array touches per level from `15` to `9` (`-40%`) and
+shrank `bw=16` per-thread horizontal footprint by `-25%`. Standalone horizontal
+TPCORE at `N=512` dropped from `556.5 -> 429.7 ms` (`1.30x`) at `bw=16` and
+`412.8 -> 390.2 ms` (`1.06x`) at `bw=8`, allowing **`bw=16` to reclaim the lead
+over `bw=8`** (`754` vs `820 ms` at `N=512` emis; `186.6` vs `193.1 ms` at
+`N=128` zero).
+
+### Full-chain 8-P-core results (`2x2.5`, 47 lev, `fp64`, real GEOS-FP step)
+
+| Case | Original Baseline | Opts 1-4 (`4df9b4a`) | +`qqv`-free | Best ms | Cumulative Speedup | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `N=24` spatial (zero) | `56.57 ms` (`424 tt/s`) | `49.02 ms` | **`49.28 ms` (`487 tt/s`)** | `48.64` | **`1.15x` (-12.9%)** | `EXACT` |
+| `N=24` spatial (emis) | `60.99 ms` (`394 tt/s`) | `50.01 ms` | **`48.47 ms` (`495 tt/s`)** | `47.82` | **`1.26x` (-20.5%)** | `EXACT` |
+| `N=128` blocks8 (zero) | — | `203.27 ms` (`630 tt/s`) | **`193.07 ms` (`663 tt/s`)** | `190.46` | — | `EXACT` |
+| `N=128` blocks8 (emis) | — | `203.82 ms` (`628 tt/s`) | **`194.59 ms` (`658 tt/s`)** | `191.74` | — | `EXACT` |
+| `N=128` blocks16 (zero) | `289.55 ms` (`442 tt/s`) | `220.80 ms` (`580 tt/s`) | **`186.61 ms` (`686 tt/s`)** | `184.29` | **`1.55x` (-35.6%)** | `EXACT` |
+| `N=128` blocks16 (emis) | `302.21 ms` (`424 tt/s`) | `227.49 ms` (`563 tt/s`) | **`191.10 ms` (`670 tt/s`)** | `188.80` | **`1.58x` (-36.8%)** | `EXACT` |
+| `N=512` blocks8 (zero) | — | `815.18 ms` (`628 tt/s`) | **`779.37 ms` (`657 tt/s`)** | `680.71` | — | `EXACT` |
+| `N=512` blocks8 (emis) | — | `812.30 ms` (`630 tt/s`) | **`820.38 ms` (`624 tt/s`)** | `805.14` | — | `EXACT` |
+| `N=512` blocks16 (zero) | `1062.58 ms` (`482 tt/s`) | `848.68 ms` (`603 tt/s`) | **`750.66 ms` (`682 tt/s`)** | `716.69` | **`1.42x` (-29.4%)** | `EXACT` |
+| `N=512` blocks16 (emis) | `1177.86 ms` (`435 tt/s`) | `842.02 ms` (`608 tt/s`) | **`754.44 ms` (`679 tt/s`)** | `717.96` | **`1.56x` (-35.9%)** | `EXACT` |
+| `N=512` blocks16 (dense) | `1174.74 ms` (`436 tt/s`) | `872.69 ms` (`587 tt/s`) | **`774.72 ms` (`661 tt/s`)** | `745.21` | **`1.52x` (-34.1%)** | `EXACT` |
