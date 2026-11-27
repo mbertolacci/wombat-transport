@@ -181,6 +181,7 @@ if njit is not None:
         nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._fzppm_tiled_batch_numba_kernel.py_func)
     _advect_one_block_fast_spatial = nb._advect_tracers_fast_numba_kernel
+    _advect_one_block_horiz_fast_spatial = nb._advect_tracers_horiz_fast_numba_kernel
 
     @njit(nogil=True, pipeline_class=NoAliasCompiler)
     def _qck_finalize_columns_serial(
@@ -700,16 +701,13 @@ if njit is not None:
         return True
 
     @njit(nogil=True)
-    def _advect_one_block_fast_serial(
+    def _advect_one_block_horiz_fast_serial(
         q: np.ndarray,
         dq1: np.ndarray,
         delp1: np.ndarray,
-        delp2: np.ndarray,
         pu: np.ndarray,
         xmass: np.ndarray,
         ymass: np.ndarray,
-        wz: np.ndarray,
-        normalized_vertical_courant: np.ndarray,
         cx: np.ndarray,
         cy: np.ndarray,
         geofac: np.ndarray,
@@ -719,7 +717,6 @@ if njit is not None:
         jn: np.ndarray,
         js: np.ndarray,
         area_1d: np.ndarray,
-        fill: bool,
         qqu: np.ndarray,
         qqv: np.ndarray,
         qqv_row_ws: np.ndarray,
@@ -736,15 +733,6 @@ if njit is not None:
         north_flux_y: np.ndarray,
         south_dao2_y: np.ndarray,
         north_dao2_y: np.ndarray,
-        q_tile_z: np.ndarray,
-        dpi_z: np.ndarray,
-        dc_z: np.ndarray,
-        al_z: np.ndarray,
-        ar_z: np.ndarray,
-        a6_z: np.ndarray,
-        prev_flux_z: np.ndarray,
-        col_neg_z: np.ndarray,
-        finalize_output: bool,
     ) -> None:
         for level in range(q.shape[0]):
             _average_const_poles_serial(q[level], delp1[level], area_1d)
@@ -826,6 +814,87 @@ if njit is not None:
                 south_flux_y,
                 north_flux_y,
             )
+
+    @njit(nogil=True)
+    def _advect_one_block_fast_serial(
+        q: np.ndarray,
+        dq1: np.ndarray,
+        delp1: np.ndarray,
+        delp2: np.ndarray,
+        pu: np.ndarray,
+        xmass: np.ndarray,
+        ymass: np.ndarray,
+        wz: np.ndarray,
+        normalized_vertical_courant: np.ndarray,
+        cx: np.ndarray,
+        cy: np.ndarray,
+        geofac: np.ndarray,
+        geofac_pc: float,
+        ua: np.ndarray,
+        va: np.ndarray,
+        jn: np.ndarray,
+        js: np.ndarray,
+        area_1d: np.ndarray,
+        fill: bool,
+        qqu: np.ndarray,
+        qqv: np.ndarray,
+        qqv_row_ws: np.ndarray,
+        q_ring_ws: np.ndarray,
+        dcx: np.ndarray,
+        fx: np.ndarray,
+        al_x: np.ndarray,
+        ar_x: np.ndarray,
+        a6_x: np.ndarray,
+        dc_x: np.ndarray,
+        qa_x: np.ndarray,
+        y_work_8x: np.ndarray,
+        south_flux_y: np.ndarray,
+        north_flux_y: np.ndarray,
+        south_dao2_y: np.ndarray,
+        north_dao2_y: np.ndarray,
+        q_tile_z: np.ndarray,
+        dpi_z: np.ndarray,
+        dc_z: np.ndarray,
+        al_z: np.ndarray,
+        ar_z: np.ndarray,
+        a6_z: np.ndarray,
+        prev_flux_z: np.ndarray,
+        col_neg_z: np.ndarray,
+        finalize_output: bool,
+    ) -> None:
+        _advect_one_block_horiz_fast_serial(
+            q,
+            dq1,
+            delp1,
+            pu,
+            xmass,
+            ymass,
+            cx,
+            cy,
+            geofac,
+            geofac_pc,
+            ua,
+            va,
+            jn,
+            js,
+            area_1d,
+            qqu,
+            qqv,
+            qqv_row_ws,
+            q_ring_ws,
+            dcx,
+            fx,
+            al_x,
+            ar_x,
+            a6_x,
+            dc_x,
+            qa_x,
+            y_work_8x,
+            south_flux_y,
+            north_flux_y,
+            south_dao2_y,
+            north_dao2_y,
+        )
         _fzppm_tiled_serial(
             delp1,
             wz,
@@ -849,6 +918,8 @@ else:
     _advect_one_block_serial = None
     _advect_one_block_fast_serial = None
     _advect_one_block_fast_spatial = None
+    _advect_one_block_horiz_fast_serial = None
+    _advect_one_block_horiz_fast_spatial = None
 
 
 @wraps(_reference.run_tpcore_one_step)

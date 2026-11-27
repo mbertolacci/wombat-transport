@@ -174,6 +174,17 @@ def test_transport_executor_and_block_width_environment(monkeypatch):
     assert _transport_executor() == "spatial"
     assert _transport_block_width("spatial", 24) == 24
     assert _transport_block_width("blocks", 24) == 8
+    assert _transport_block_width("blocks", 24, workers=8, avx512=False) == 8
+    assert _transport_block_width("blocks", 128, workers=8, avx512=False) == 16
+    assert _transport_block_width("blocks", 128, workers=16, avx512=True) == 8
+    assert _transport_block_width("blocks", 512, workers=8, avx512=False) == 16
+    assert _transport_block_width("blocks", 512, workers=16, avx512=True) == 32
+    assert _transport_block_width("blocks", 512, workers=32, avx512=True) == 16
+    assert _transport_block_width("blocks", 512, workers=48, avx512=True) == 12
+    assert _transport_block_width("blocks", 768, workers=48, avx512=True) == 16
+    assert _transport_block_width("blocks", 1536, workers=24, avx512=True) == 32
+    assert _transport_block_width("blocks", 1536, workers=48, avx512=True) == 32
+    assert _transport_block_width("blocks", 1536, workers=48, avx512=False) == 16
     assert _cuda_block_width(24) == 24
     assert _cuda_block_width(128) == 32
 
