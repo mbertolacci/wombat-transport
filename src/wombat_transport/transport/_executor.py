@@ -49,6 +49,8 @@ class TransportWorkspace:
     workers: int
     qqu: np.ndarray
     qqv: np.ndarray
+    qqv_row_work: np.ndarray
+    q_ring_work: np.ndarray
     x: tuple[np.ndarray, ...]
     y: tuple[np.ndarray, ...]
     y_spatial: tuple[np.ndarray, ...]
@@ -117,6 +119,11 @@ def make_transport_workspace(
         workers=workers,
         qqu=np.empty((nblock, nlat, nlon, lane), dtype=np.float64),
         qqv=np.empty((nblock, nlat, nlon, lane), dtype=np.float64),
+        qqv_row_work=np.empty((workers, nlon, lane), dtype=np.float64),
+        q_ring_work=np.empty(
+            (workers, tpcore_operator._TPCORE_QQV_RING_CAP, nlon, lane),
+            dtype=np.float64,
+        ),
         x=tpcore_kernels._make_xtp_numba_workspace(workers, nlat, nlon, lane),
         y=y,
         y_spatial=y_spatial,
@@ -258,6 +265,8 @@ def apply_transport(
         bool(fill),
         workspace.qqu,
         workspace.qqv,
+        workspace.qqv_row_work,
+        workspace.q_ring_work,
         *workspace.x,
         workspace.y_stream_work_serial,
         workspace.y[4],
@@ -504,6 +513,7 @@ if njit is not None:
         ) = tpcore_plan
         qqu, qqv, south_flux, north_flux, south_dao2, north_dao2 = tpcore_block_work
         (
+            qqv_row_ws, q_ring_ws,
             dcx, fx, al_x, ar_x, a6_x, dc_x, qa_x,
             y_work_8x,
             q_tile_z, dpi_z, dc_z, al_z, ar_z, a6_z, prev_flux_z, col_neg_z,
@@ -511,7 +521,8 @@ if njit is not None:
         _advect_one_block_fast_serial(
             q, dq1, delp1, delp2, pu, xmass, ymass, wz,
             normalized_vertical_courant, cx, cy,
-            geofac, geofac_pc, ua, va, jn, js, area_1d, fill, qqu, qqv,
+            geofac, geofac_pc, ua, va, jn, js, area_1d, fill,
+            qqu, qqv, qqv_row_ws, q_ring_ws,
             dcx, fx, al_x, ar_x, a6_x, dc_x, qa_x,
             y_work_8x, south_flux, north_flux, south_dao2, north_dao2,
             q_tile_z, dpi_z, dc_z, al_z, ar_z, a6_z, prev_flux_z, col_neg_z,
@@ -565,6 +576,8 @@ if njit is not None:
         fill,
         qqu,
         qqv,
+        qqv_row_ws,
+        q_ring_ws,
         dcx,
         fx,
         al_x,
@@ -628,6 +641,7 @@ if njit is not None:
             ua, va, jn, js, area_1d, fill,
         )
         tpcore_worker_work = (
+            qqv_row_ws, q_ring_ws,
             dcx, fx, al_x, ar_x, a6_x, dc_x, qa_x,
             y_work_8x,
             q_tile_z, dpi_z, dc_z, al_z, ar_z, a6_z, prev_flux_z, col_neg_z,
