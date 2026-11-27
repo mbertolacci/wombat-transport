@@ -2018,7 +2018,7 @@ def test_compiled_transport_policies_match_direct_kernels(monkeypatch, surface_f
     actual = np.concatenate([block.q for block in workspace.blocks], axis=3)[..., :ntracer]
 
     assert actual_negative == expected_negative
-    np.testing.assert_allclose(actual, expected, rtol=3.0e-16, atol=2.0e-19)
+    np.testing.assert_allclose(actual, expected, rtol=2.0e-15, atol=2.0e-19)
 
 
 def test_python_tpcore_trace_preserves_final_output_on_low_courant_fixture():

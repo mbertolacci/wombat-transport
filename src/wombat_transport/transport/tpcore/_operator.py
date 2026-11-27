@@ -7,15 +7,21 @@ from functools import wraps
 
 import numpy as np
 
-from wombat_transport.transport.numba_control import NoAliasCompiler
+from wombat_transport.transport.numba_control import (
+    NoAliasCompiler,
+    configure_numba_threads,
+    numba_available_and_enabled,
+    numba_thread_count,
+)
 from wombat_transport.transport.tpcore import _kernels as nb
 from wombat_transport.transport.tpcore import _reference
 
 if nb._NUMBA_AVAILABLE:
-    from numba import get_thread_id, njit
+    from numba import get_thread_id, njit, prange
 else:  # pragma: no cover - exercised in environments without numba.
     get_thread_id = None
     njit = None
+    prange = range
 
 _TPCORE_QQV_RING_CAP = 8
 
@@ -123,6 +129,19 @@ def load_tpcore_workspace(tracer_conc: np.ndarray, workspace: TpcoreWorkspace) -
         raise ValueError("block workspace does not match tracer_conc")
     lane_width = workspace.lane_width
     ntracer = tracer_conc.shape[-1]
+    if (
+        _load_tpcore_blocks_parallel is not None
+        and len(workspace.blocks) >= 2
+        and numba_available_and_enabled()
+        and numba_thread_count() > 1
+    ):
+        configure_numba_threads(available=True)
+        _load_tpcore_blocks_parallel(
+            np.ascontiguousarray(tracer_conc),
+            workspace.state_a,
+            ntracer,
+        )
+        return
     for block, block_workspace in enumerate(workspace.blocks):
         start = block * lane_width
         stop = min(start + lane_width, ntracer)
@@ -144,6 +163,55 @@ def unpack_tpcore_workspace(workspace: TpcoreWorkspace) -> np.ndarray:
 
 
 if njit is not None:
+    @njit(parallel=True, nogil=True, cache=True)
+    def _load_tpcore_blocks_parallel(
+        src: np.ndarray,
+        dst: np.ndarray,
+        ntracer: int,
+    ) -> None:
+        """Pack canonical tracers into block storage with parallel NUMA first-touch."""
+        nblock, nlev, nlat, nlon, lane = dst.shape
+        for block in prange(nblock):
+            start = block * lane
+            width = ntracer - start
+            if width > lane:
+                width = lane
+            for k in range(nlev):
+                for j in range(nlat):
+                    for i in range(nlon):
+                        for tr in range(width):
+                            dst[block, k, j, i, tr] = src[k, j, i, start + tr]
+                        for tr in range(width, lane):
+                            dst[block, k, j, i, tr] = 0.0
+
+    @njit(parallel=True, nogil=True, cache=True)
+    def _reblock_blocks_parallel(
+        src: np.ndarray,
+        dst: np.ndarray,
+        tracer_count: int,
+    ) -> None:
+        """Reblock 6-D tracer storage with parallel NUMA first-touch per target block."""
+        ntime, nblock, nlev, nlat, nlon, dst_lane = dst.shape
+        src_lane = src.shape[5]
+        for target_block in prange(nblock):
+            block_start = target_block * dst_lane
+            active = tracer_count - block_start
+            if active > dst_lane:
+                active = dst_lane
+            for t in range(ntime):
+                for k in range(nlev):
+                    for j in range(nlat):
+                        for i in range(nlon):
+                            for lane in range(active):
+                                global_tr = block_start + lane
+                                sb = global_tr // src_lane
+                                sl = global_tr - sb * src_lane
+                                dst[t, target_block, k, j, i, lane] = src[
+                                    t, sb, k, j, i, sl
+                                ]
+                            for lane in range(active, dst_lane):
+                                dst[t, target_block, k, j, i, lane] = 0.0
+
     # Recompile the existing leaf implementations without their internal
     # parallel regions.  This keeps arithmetic identical while assigning
     # concurrency exclusively to independent tracer blocks.
@@ -154,28 +222,28 @@ if njit is not None:
         nogil=True, pipeline_class=NoAliasCompiler
     )(nb._init_dq_mass_numba_kernel.py_func)
     _calc_cross_terms_serial = njit(
-        nogil=True, pipeline_class=NoAliasCompiler
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._calc_advec_cross_terms_batch_numba_kernel.py_func)
     _xadv_dao2_apply_serial = njit(
-        nogil=True, pipeline_class=NoAliasCompiler
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._xadv_dao2_apply_batch_numba_kernel.py_func)
     _yadv_dao2_apply_serial = njit(
-        nogil=True, pipeline_class=NoAliasCompiler
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._yadv_dao2_apply_batch_numba_kernel.py_func)
     _xtp_serial = njit(
-        nogil=True, pipeline_class=NoAliasCompiler
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._xtp_batch_numba_kernel.py_func)
     _ytp_serial = njit(
-        nogil=True, pipeline_class=NoAliasCompiler
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._ytp_batch_numba_kernel.py_func)
     _fzppm_serial = njit(
         nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._fzppm_batch_numba_kernel.py_func)
     _xyadv_dao2_apply_serial = njit(
-        nogil=True, pipeline_class=NoAliasCompiler
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._xyadv_dao2_apply_batch_numba_kernel.py_func)
     _ytp_streaming_serial = njit(
-        nogil=True, pipeline_class=NoAliasCompiler
+        nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
     )(nb._ytp_streaming_batch_numba_kernel.py_func)
     _fzppm_tiled_serial = njit(
         nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler
@@ -316,7 +384,7 @@ if njit is not None:
         )
         _qck_finalize_columns_serial(dq1, delp2, fill, finalize_output)
 
-    @njit(nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler)
     def _calc_qqu_only_serial(
         q: np.ndarray,
         dq1: np.ndarray,
@@ -377,7 +445,7 @@ if njit is not None:
                         delta = ua_value * (q[j, iu_mod, tr] - q[j, ip1, tr])
                         qqu[j, i, tr] = q_center + 0.5 * delta
 
-    @njit(nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler)
     def _fused_qqv_row_xtp_dao2_serial(
         q: np.ndarray,
         dq1: np.ndarray,
@@ -915,6 +983,8 @@ if njit is not None:
             _qck_finalize_columns_serial(dq1, delp2, False, True)
 
 else:
+    _load_tpcore_blocks_parallel = None
+    _reblock_blocks_parallel = None
     _advect_one_block_serial = None
     _advect_one_block_fast_serial = None
     _advect_one_block_fast_spatial = None

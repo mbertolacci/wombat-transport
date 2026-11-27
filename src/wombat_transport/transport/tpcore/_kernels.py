@@ -688,7 +688,13 @@ if njit is not None:
             _finalize_tpcore_output_numba_kernel(dq1, delp2)
 
 
-    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(
+        cache=True,
+        parallel=True,
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
     def _calc_advec_cross_terms_batch_numba_kernel(
         q: np.ndarray,
         ua: np.ndarray,
@@ -912,7 +918,13 @@ if njit is not None:
                 ady[nlat - 1, i, tracer] = north
 
 
-    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(
+        cache=True,
+        parallel=True,
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
     def _xadv_dao2_apply_batch_numba_kernel(
         q: np.ndarray,
         qqv: np.ndarray,
@@ -944,7 +956,13 @@ if njit is not None:
                     q[j, i, tracer] += ru * (a1 * ru + b1) + c1
 
 
-    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(
+        cache=True,
+        parallel=True,
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
     def _yadv_dao2_apply_batch_numba_kernel(
         q: np.ndarray,
         qqu: np.ndarray,
@@ -1023,7 +1041,13 @@ if njit is not None:
                 q[nlat - 1, i, tracer] += north
 
 
-    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(
+        cache=True,
+        parallel=True,
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
     def _xtp_batch_numba_kernel(
         dq1: np.ndarray,
         qqv: np.ndarray,
@@ -1198,7 +1222,13 @@ if njit is not None:
                 dq1[j, nlon - 1, tracer] += fx_row[nlon - 1, tracer] - fx_row[0, tracer]
 
 
-    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(
+        cache=True,
+        parallel=True,
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
     def _ytp_batch_numba_kernel(
         dq1: np.ndarray,
         qqu: np.ndarray,
@@ -1545,7 +1575,13 @@ if njit is not None:
                 for tracer in range(ntracer):
                     dq1[nlev - 1, j, i, tracer] += prev_flux[tracer]
 
-    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(
+        cache=True,
+        parallel=True,
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
     def _xyadv_dao2_apply_batch_numba_kernel(
         q: np.ndarray,
         qqu: np.ndarray,
@@ -1638,7 +1674,13 @@ if njit is not None:
                 q[nlat - 2, i, tracer] += north
                 q[nlat - 1, i, tracer] += north
 
-    @njit(cache=True, parallel=True, nogil=True, pipeline_class=NoAliasCompiler)
+    @njit(
+        cache=True,
+        parallel=True,
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
     def _ytp_streaming_batch_numba_kernel(
         dq1: np.ndarray,
         qqu: np.ndarray,
