@@ -1734,21 +1734,36 @@ if njit is not None:
             for j in range(1, nlat - 1):
                 jp1 = j + 1
                 if jp1 < nlat - 1:
-                    has_m2 = jp1 >= 2
-                    has_p2 = jp1 + 2 < nlat
-                    for t in range(tlen):
-                        i = i0 + t
-                        for tracer in range(ntracer):
-                            qjm2 = qqu[jp1 - 2, i, tracer] if has_m2 else 0.0
-                            qjm1 = qqu[jp1 - 1, i, tracer]
-                            qj = qqu[jp1, i, tracer]
-                            qjp1 = qqu[jp1 + 1, i, tracer]
-                            qjp2 = qqu[jp1 + 2, i, tracer] if has_p2 else 0.0
-                            tmp = (8.0 * (qjp1 - qjm1) + qjm2 - qjp2) * r24
-                            pmax = max(qjm1, qj, qjp1) - qj
-                            pmin = qj - min(qjm1, qj, qjp1)
-                            bounded = min(abs(tmp), pmin, pmax)
-                            dcy_p1[t, tracer] = bounded if tmp >= 0.0 else -bounded
+                    if jp1 >= 2 and jp1 + 2 < nlat:
+                        for t in range(tlen):
+                            i = i0 + t
+                            for tracer in range(ntracer):
+                                qjm2 = qqu[jp1 - 2, i, tracer]
+                                qjm1 = qqu[jp1 - 1, i, tracer]
+                                qj = qqu[jp1, i, tracer]
+                                qjp1 = qqu[jp1 + 1, i, tracer]
+                                qjp2 = qqu[jp1 + 2, i, tracer]
+                                tmp = (8.0 * (qjp1 - qjm1) + qjm2 - qjp2) * r24
+                                pmax = max(qjm1, qj, qjp1) - qj
+                                pmin = qj - min(qjm1, qj, qjp1)
+                                bounded = min(abs(tmp), pmin, pmax)
+                                dcy_p1[t, tracer] = bounded if tmp >= 0.0 else -bounded
+                    else:
+                        has_m2 = jp1 >= 2
+                        has_p2 = jp1 + 2 < nlat
+                        for t in range(tlen):
+                            i = i0 + t
+                            for tracer in range(ntracer):
+                                qjm2 = qqu[jp1 - 2, i, tracer] if has_m2 else 0.0
+                                qjm1 = qqu[jp1 - 1, i, tracer]
+                                qj = qqu[jp1, i, tracer]
+                                qjp1 = qqu[jp1 + 1, i, tracer]
+                                qjp2 = qqu[jp1 + 2, i, tracer] if has_p2 else 0.0
+                                tmp = (8.0 * (qjp1 - qjm1) + qjm2 - qjp2) * r24
+                                pmax = max(qjm1, qj, qjp1) - qj
+                                pmin = qj - min(qjm1, qj, qjp1)
+                                bounded = min(abs(tmp), pmin, pmax)
+                                dcy_p1[t, tracer] = bounded if tmp >= 0.0 else -bounded
                 else:
                     for t in range(tlen):
                         for tracer in range(ntracer):
@@ -1760,73 +1775,105 @@ if njit is not None:
                         for tracer in range(ntracer):
                             qj = qqu[j, i, tracer]
                             alv = al_raw[t, tracer]
-                            arv = 0.5 * (qj + qqu[jp1, i, tracer])
-                            arv += (dcy_0[t, tracer] - dcy_p1[t, tracer]) * r13
+                            dcy0 = dcy_0[t, tracer]
+                            dcyp1 = dcy_p1[t, tracer]
+                            arv = 0.5 * (qj + qqu[jp1, i, tracer]) + (dcy0 - dcyp1) * r13
                             al_raw[t, tracer] = arv
 
                             a6v = 3.0 * (qj + qj - (alv + arv))
-                            if dcy_0[t, tracer] == 0.0:
-                                a6v = 0.0
-                                alv = qj
-                                arv = qj
-                            else:
-                                da1 = arv - alv
-                                da2 = da1 * da1
-                                a6da = a6v * da1
-                                if a6da < -da2:
-                                    a6v = 3.0 * (alv - qj)
-                                    arv = alv - a6v
-                                elif a6da > da2:
-                                    a6v = 3.0 * (arv - qj)
-                                    alv = arv - a6v
-                            al_prev[t, tracer] = alv
-                            ar_prev[t, tracer] = arv
-                            a6_prev[t, tracer] = a6v
-                            dcy_0[t, tracer] = dcy_p1[t, tracer]
+                            da1 = arv - alv
+                            da2 = da1 * da1
+                            a6da = a6v * da1
+                            lt = a6da < -da2
+                            gt = (not lt) and (a6da > da2)
+                            a6_lt = 3.0 * (alv - qj)
+                            a6_gt = 3.0 * (arv - qj)
+                            a6_nz = a6_lt if lt else (a6_gt if gt else a6v)
+                            ar_nz = (alv - a6_lt) if lt else arv
+                            al_nz = (arv - a6_gt) if gt else alv
+                            is_zero = dcy0 == 0.0
+                            al_prev[t, tracer] = qj if is_zero else al_nz
+                            ar_prev[t, tracer] = qj if is_zero else ar_nz
+                            a6_prev[t, tracer] = 0.0 if is_zero else a6_nz
+                            dcy_0[t, tracer] = dcyp1
                 elif j == j1p:
                     for t in range(tlen):
                         i = i0 + t
                         c = cy[j, i]
                         ym = ymass[j, i]
-                        for tracer in range(ntracer):
-                            qj = qqu[j, i, tracer]
-                            alv = al_raw[t, tracer]
-                            arv = 0.5 * (qj + qqu[jp1, i, tracer])
-                            arv += (dcy_0[t, tracer] - dcy_p1[t, tracer]) * r13
-                            al_raw[t, tracer] = arv
+                        if c > 0.0:
+                            hc = 0.5 * c
+                            c_a6 = 1.0 - r23 * c
+                            for tracer in range(ntracer):
+                                qj = qqu[j, i, tracer]
+                                alv = al_raw[t, tracer]
+                                dcy0 = dcy_0[t, tracer]
+                                dcyp1 = dcy_p1[t, tracer]
+                                arv = 0.5 * (qj + qqu[jp1, i, tracer]) + (dcy0 - dcyp1) * r13
+                                al_raw[t, tracer] = arv
 
-                            a6v = 3.0 * (qj + qj - (alv + arv))
-                            if dcy_0[t, tracer] == 0.0:
-                                a6v = 0.0
-                                alv = qj
-                                arv = qj
-                            else:
+                                fy = (
+                                    ar_prev[t, tracer]
+                                    + hc * (
+                                        al_prev[t, tracer]
+                                        - ar_prev[t, tracer]
+                                        + a6_prev[t, tracer] * c_a6
+                                    )
+                                ) * ym
+                                prev_flux[t, tracer] = fy
+                                south_flux[i, tracer] = fy
+
+                                a6v = 3.0 * (qj + qj - (alv + arv))
                                 da1 = arv - alv
                                 da2 = da1 * da1
                                 a6da = a6v * da1
-                                if a6da < -da2:
-                                    a6v = 3.0 * (alv - qj)
-                                    arv = alv - a6v
-                                elif a6da > da2:
-                                    a6v = 3.0 * (arv - qj)
-                                    alv = arv - a6v
+                                lt = a6da < -da2
+                                gt = (not lt) and (a6da > da2)
+                                a6_lt = 3.0 * (alv - qj)
+                                a6_gt = 3.0 * (arv - qj)
+                                a6_nz = a6_lt if lt else (a6_gt if gt else a6v)
+                                ar_nz = (alv - a6_lt) if lt else arv
+                                al_nz = (arv - a6_gt) if gt else alv
+                                is_zero = dcy0 == 0.0
+                                al_prev[t, tracer] = qj if is_zero else al_nz
+                                ar_prev[t, tracer] = qj if is_zero else ar_nz
+                                a6_prev[t, tracer] = 0.0 if is_zero else a6_nz
+                                dcy_0[t, tracer] = dcyp1
+                        else:
+                            hc = 0.5 * c
+                            c_a6 = 1.0 + r23 * c
+                            for tracer in range(ntracer):
+                                qj = qqu[j, i, tracer]
+                                alv = al_raw[t, tracer]
+                                dcy0 = dcy_0[t, tracer]
+                                dcyp1 = dcy_p1[t, tracer]
+                                arv = 0.5 * (qj + qqu[jp1, i, tracer]) + (dcy0 - dcyp1) * r13
+                                al_raw[t, tracer] = arv
 
-                            if c > 0.0:
-                                fy = ar_prev[t, tracer] + 0.5 * c * (
-                                    al_prev[t, tracer]
-                                    - ar_prev[t, tracer]
-                                    + a6_prev[t, tracer] * (1.0 - r23 * c)
-                                )
-                            else:
-                                fy = alv - 0.5 * c * (arv - alv + a6v * (1.0 + r23 * c))
-                            fy *= ym
-                            prev_flux[t, tracer] = fy
-                            south_flux[i, tracer] = fy
+                                a6v = 3.0 * (qj + qj - (alv + arv))
+                                da1 = arv - alv
+                                da2 = da1 * da1
+                                a6da = a6v * da1
+                                lt = a6da < -da2
+                                gt = (not lt) and (a6da > da2)
+                                a6_lt = 3.0 * (alv - qj)
+                                a6_gt = 3.0 * (arv - qj)
+                                a6_nz = a6_lt if lt else (a6_gt if gt else a6v)
+                                ar_nz = (alv - a6_lt) if lt else arv
+                                al_nz = (arv - a6_gt) if gt else alv
+                                is_zero = dcy0 == 0.0
+                                al_lim = qj if is_zero else al_nz
+                                ar_lim = qj if is_zero else ar_nz
+                                a6_lim = 0.0 if is_zero else a6_nz
 
-                            al_prev[t, tracer] = alv
-                            ar_prev[t, tracer] = arv
-                            a6_prev[t, tracer] = a6v
-                            dcy_0[t, tracer] = dcy_p1[t, tracer]
+                                fy = (al_lim - hc * (ar_lim - al_lim + a6_lim * c_a6)) * ym
+                                prev_flux[t, tracer] = fy
+                                south_flux[i, tracer] = fy
+
+                                al_prev[t, tracer] = al_lim
+                                ar_prev[t, tracer] = ar_lim
+                                a6_prev[t, tracer] = a6_lim
+                                dcy_0[t, tracer] = dcyp1
                 else:
                     jm1 = j - 1
                     gf = geofac[jm1]
@@ -1835,47 +1882,82 @@ if njit is not None:
                         i = i0 + t
                         c = cy[j, i]
                         ym = ymass[j, i]
-                        for tracer in range(ntracer):
-                            qj = qqu[j, i, tracer]
-                            alv = al_raw[t, tracer]
-                            arv = 0.5 * (qj + qqu[jp1, i, tracer])
-                            arv += (dcy_0[t, tracer] - dcy_p1[t, tracer]) * r13
-                            al_raw[t, tracer] = arv
+                        if c > 0.0:
+                            hc = 0.5 * c
+                            c_a6 = 1.0 - r23 * c
+                            for tracer in range(ntracer):
+                                qj = qqu[j, i, tracer]
+                                alv = al_raw[t, tracer]
+                                dcy0 = dcy_0[t, tracer]
+                                dcyp1 = dcy_p1[t, tracer]
+                                arv = 0.5 * (qj + qqu[jp1, i, tracer]) + (dcy0 - dcyp1) * r13
+                                al_raw[t, tracer] = arv
 
-                            a6v = 3.0 * (qj + qj - (alv + arv))
-                            if dcy_0[t, tracer] == 0.0:
-                                a6v = 0.0
-                                alv = qj
-                                arv = qj
-                            else:
+                                fy = (
+                                    ar_prev[t, tracer]
+                                    + hc * (
+                                        al_prev[t, tracer]
+                                        - ar_prev[t, tracer]
+                                        + a6_prev[t, tracer] * c_a6
+                                    )
+                                ) * ym
+                                dq1[jm1, i, tracer] += (prev_flux[t, tracer] - fy) * gf
+                                prev_flux[t, tracer] = fy
+
+                                a6v = 3.0 * (qj + qj - (alv + arv))
                                 da1 = arv - alv
                                 da2 = da1 * da1
                                 a6da = a6v * da1
-                                if a6da < -da2:
-                                    a6v = 3.0 * (alv - qj)
-                                    arv = alv - a6v
-                                elif a6da > da2:
-                                    a6v = 3.0 * (arv - qj)
-                                    alv = arv - a6v
+                                lt = a6da < -da2
+                                gt = (not lt) and (a6da > da2)
+                                a6_lt = 3.0 * (alv - qj)
+                                a6_gt = 3.0 * (arv - qj)
+                                a6_nz = a6_lt if lt else (a6_gt if gt else a6v)
+                                ar_nz = (alv - a6_lt) if lt else arv
+                                al_nz = (arv - a6_gt) if gt else alv
+                                is_zero = dcy0 == 0.0
+                                al_prev[t, tracer] = qj if is_zero else al_nz
+                                ar_prev[t, tracer] = qj if is_zero else ar_nz
+                                a6_prev[t, tracer] = 0.0 if is_zero else a6_nz
+                                dcy_0[t, tracer] = dcyp1
+                        else:
+                            hc = 0.5 * c
+                            c_a6 = 1.0 + r23 * c
+                            for tracer in range(ntracer):
+                                qj = qqu[j, i, tracer]
+                                alv = al_raw[t, tracer]
+                                dcy0 = dcy_0[t, tracer]
+                                dcyp1 = dcy_p1[t, tracer]
+                                arv = 0.5 * (qj + qqu[jp1, i, tracer]) + (dcy0 - dcyp1) * r13
+                                al_raw[t, tracer] = arv
 
-                            if c > 0.0:
-                                fy = ar_prev[t, tracer] + 0.5 * c * (
-                                    al_prev[t, tracer]
-                                    - ar_prev[t, tracer]
-                                    + a6_prev[t, tracer] * (1.0 - r23 * c)
-                                )
-                            else:
-                                fy = alv - 0.5 * c * (arv - alv + a6v * (1.0 + r23 * c))
-                            fy *= ym
-                            dq1[jm1, i, tracer] += (prev_flux[t, tracer] - fy) * gf
-                            prev_flux[t, tracer] = fy
-                            if is_north:
-                                north_flux[i, tracer] = fy
+                                a6v = 3.0 * (qj + qj - (alv + arv))
+                                da1 = arv - alv
+                                da2 = da1 * da1
+                                a6da = a6v * da1
+                                lt = a6da < -da2
+                                gt = (not lt) and (a6da > da2)
+                                a6_lt = 3.0 * (alv - qj)
+                                a6_gt = 3.0 * (arv - qj)
+                                a6_nz = a6_lt if lt else (a6_gt if gt else a6v)
+                                ar_nz = (alv - a6_lt) if lt else arv
+                                al_nz = (arv - a6_gt) if gt else alv
+                                is_zero = dcy0 == 0.0
+                                al_lim = qj if is_zero else al_nz
+                                ar_lim = qj if is_zero else ar_nz
+                                a6_lim = 0.0 if is_zero else a6_nz
 
-                            al_prev[t, tracer] = alv
-                            ar_prev[t, tracer] = arv
-                            a6_prev[t, tracer] = a6v
-                            dcy_0[t, tracer] = dcy_p1[t, tracer]
+                                fy = (al_lim - hc * (ar_lim - al_lim + a6_lim * c_a6)) * ym
+                                dq1[jm1, i, tracer] += (prev_flux[t, tracer] - fy) * gf
+                                prev_flux[t, tracer] = fy
+
+                                al_prev[t, tracer] = al_lim
+                                ar_prev[t, tracer] = ar_lim
+                                a6_prev[t, tracer] = a6_lim
+                                dcy_0[t, tracer] = dcyp1
+                        if is_north:
+                            for tracer in range(ntracer):
+                                north_flux[i, tracer] = prev_flux[t, tracer]
 
         for tracer in range(ntracer):
             sumsp = 0.0
@@ -2336,22 +2418,23 @@ if njit is not None:
             for t in range(tlen):
                 for tr in range(ntracer):
                     qa = qt[k, t, tr]
-                    a6v = 3.0 * (qa + qa - (al[k, t, tr] + ar[k, t, tr]))
-                    if dc[k, t, tr] == 0.0:
-                        a6[k, t, tr] = 0.0
-                        al[k, t, tr] = qa
-                        ar[k, t, tr] = qa
-                    else:
-                        da1 = ar[k, t, tr] - al[k, t, tr]
-                        da2 = da1 * da1
-                        a6da = a6v * da1
-                        if a6da < -da2:
-                            a6v = 3.0 * (al[k, t, tr] - qa)
-                            ar[k, t, tr] = al[k, t, tr] - a6v
-                        elif a6da > da2:
-                            a6v = 3.0 * (ar[k, t, tr] - qa)
-                            al[k, t, tr] = ar[k, t, tr] - a6v
-                        a6[k, t, tr] = a6v
+                    alv = al[k, t, tr]
+                    arv = ar[k, t, tr]
+                    a6v = 3.0 * (qa + qa - (alv + arv))
+                    da1 = arv - alv
+                    da2 = da1 * da1
+                    a6da = a6v * da1
+                    lt = a6da < -da2
+                    gt = (not lt) and (a6da > da2)
+                    a6_lt = 3.0 * (alv - qa)
+                    a6_gt = 3.0 * (arv - qa)
+                    a6_nz = a6_lt if lt else (a6_gt if gt else a6v)
+                    ar_nz = (alv - a6_lt) if lt else arv
+                    al_nz = (arv - a6_gt) if gt else alv
+                    is_zero = dc[k, t, tr] == 0.0
+                    a6[k, t, tr] = 0.0 if is_zero else a6_nz
+                    al[k, t, tr] = qa if is_zero else al_nz
+                    ar[k, t, tr] = qa if is_zero else ar_nz
 
         for k in range(2, nlev - 2):
             for t in range(tlen):
@@ -2364,11 +2447,7 @@ if njit is not None:
                     lac = qq + 1.5 * dca_km1 + 0.5 * dpi_km1
                     qmin = min(qq, qmp, lac)
                     qmax = max(qq, qmp, lac)
-                    arv = ar[k, t, tr]
-                    if arv < qmin:
-                        arv = qmin
-                    elif arv > qmax:
-                        arv = qmax
+                    arv = min(max(ar[k, t, tr], qmin), qmax)
                     ar[k, t, tr] = arv
 
                     dca_kp1 = dpi[k + 1, t, tr] - dpi_k
@@ -2376,11 +2455,7 @@ if njit is not None:
                     lac = qq + 1.5 * dca_kp1 - 0.5 * dpi_k
                     qmin = min(qq, qmp, lac)
                     qmax = max(qq, qmp, lac)
-                    alv = al[k, t, tr]
-                    if alv < qmin:
-                        alv = qmin
-                    elif alv > qmax:
-                        alv = qmax
+                    alv = min(max(al[k, t, tr], qmin), qmax)
                     al[k, t, tr] = alv
                     a6[k, t, tr] = 3.0 * (qq + qq - (arv + alv))
 

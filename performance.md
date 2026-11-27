@@ -4695,3 +4695,40 @@ Measured A/B gains vs `af44f3f`:
   `368.2 -> 345.3 ms` (`4448 tt/s`, `1.07x`), `N=1536 bw=32` zero
   `360.9 -> 353.0 ms` (`1.02x`), and `w=16` `N=512 bw=32` zero
   `280.0 -> 270.9 ms` (`1890 tt/s`, `1.03x`).
+
+### Branchless Streaming `xtp`/`ytp`/`fzppm` and Zero-`idiv` DAO2 (`2026-11-27`)
+
+Targeted the remaining 64% horizontal-TPCORE compute/branching bottleneck
+(`src/wombat_transport/transport/tpcore/_kernels.py`,
+`src/wombat_transport/transport/tpcore/_operator.py`):
+- **Fused register-streaming `xtp`:** Collapsed the 3 separate `al_row`/`ar_row`/`a6_row`
+  passes (`110 KB`/row at `bw=32`) into one `1 KB` L1D-resident streaming pass
+  carrying `(al_prev, ar_prev, a6_prev, al_raw_cur)`, with hoisted `c > 0.0`
+  and branchless monotonic PPM limiters.
+- **Branchless `ytp` and `fzppm`:** Hoisted `c > 0.0`, `is_north`, and
+  `has_m2`/`has_p2` outside the tracer-lane SIMD loops in `_ytp_streaming_batch_numba_kernel`,
+  and converted all nested `dc == 0` / `a6da` / `min-max` PPM limiters in `ytp`
+  and `_fzppm_tile_to_vmr_qt` to branchless vector selects.
+- **Zero-`idiv` wraparound & hoisted DAO2 bounds:** Replaced signed `% nlon`
+  (`idiv`) in `calc_qqu`, `dcx_row`, `xtp`, and `dao2` with peeled interior
+  indices / conditional wraparound, and hoisted `jm1 >= 0 and jp1 < nlat`
+  outside the inner `lane` loop.
+
+Verified `152 passed` across `tests/test_transport.py` + `tests/test_gc_harness.py`
+(`9.2e-18` vs `run_transport_one_step`, `3.8e-19` `spatial == blocks`).
+
+Measured A/B gains vs `fa68d01`:
+- **Local 8 pinned P-cores (`i7-14700KF`):**
+  - `N=128 bw=16` zero / emis: `164.4 -> 149.0 ms` (**`859 tt/s`**, `1.10x`, `1.94x` vs `6d5e964`) / `178.6 -> 156.3 ms` (**`819 tt/s`**, `1.14x`, `1.93x` vs `6d5e964`)
+  - `N=512 bw=16` zero / emis / dense: `672.1 -> 611.7 ms` (**`837 tt/s`**, `586 ms` best, `1.10x`, `1.74x` vs `6d5e964`) / `688.7 -> 613.3 ms` (**`835 tt/s`**, `1.12x`, `1.92x` vs `6d5e964`) / `696.0 -> 602.4 ms` (**`850 tt/s`**, `595 ms` best, `1.16x`, **`1.95x` vs `6d5e964`**)
+- **Kaya EPYC 9474F (`k011`, `CPUs 2-47, 50, 51`, `OMP_PROC_BIND=close OMP_PLACES=cores`):**
+  - `w=16` `N=512 bw=32` zero / emis: `272.1 -> 243.9 ms` (**`2099 tt/s`**, `1.12x`, **`2.67x` vs `6d5e964`**) / `262.3 -> 245.7 ms` (**`2084 tt/s`**, `1.07x`, **`2.43x` vs `6d5e964` `bw=32` / `4.12x` vs default `bw=8`**)
+  - `w=48` `N=512 bw=12` zero: `156.6 -> 149.3 ms` (**`3429 tt/s`**, `1.05x`)
+  - `w=48` `N=768 bw=16` zero / emis / dense: `165.2 -> 162.3 ms` (`4733 tt/s`, `1.02x`) / `178.6 -> 157.2 ms` (**`4887 tt/s`**, `1.14x`) / `175.4 -> 158.5 ms` (**`4846 tt/s`**, `1.11x`)
+  - `w=48` `N=1536 bw=32` zero / emis: `321.1 -> 314.2 ms` (`4888 tt/s`, `1.02x`) / `343.6 -> 307.5 ms` (**`4995 tt/s`**, `304.8 ms` / **`5040 tt/s`** best, `1.12x`)
+
+At **`4995 tt/s`** (`102.5 ms` equiv. per 512 tracers, `~47%` of measured
+single-socket STREAM Triad bandwidth), a single 48-core Kaya EPYC 9474F socket
+now reaches **`0.76x` of Kaya's V100-32GB (`6557 tt/s`)** and **`0.59x` of
+Kaya's MI210 (`8453 tt/s`)** in `fp64`, while 16 EPYC cores (`2099 tt/s`)
+exceed an RTX 4070 Ti SUPER (`1884 tt/s`) by `+11%`.
