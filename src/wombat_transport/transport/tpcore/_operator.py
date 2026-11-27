@@ -418,17 +418,20 @@ if njit is not None:
                     ua_value = ua[j, i]
                     iu0 = int(ua_value)
                     ru = ua_value - float(iu0)
-                    iu = i - iu0
-                    iu_mod = iu % nlon
+                    iu_mod = i - iu0
+                    while iu_mod < 0:
+                        iu_mod += nlon
+                    while iu_mod >= nlon:
+                        iu_mod -= nlon
                     if ua_value >= 0.0:
-                        im1 = (iu - 1) % nlon
+                        im1 = iu_mod - 1 if iu_mod > 0 else nlon - 1
                         for tr in range(ntracer):
                             q_center = q[j, i, tr]
                             q_i = q[j, iu_mod, tr]
                             delta = q_i + ru * (q[j, im1, tr] - q_i) - q_center
                             qqu[j, i, tr] = q_center + 0.5 * delta
                     else:
-                        ip1 = (iu + 1) % nlon
+                        ip1 = iu_mod + 1 if iu_mod < nlon - 1 else 0
                         for tr in range(ntracer):
                             q_center = q[j, i, tr]
                             q_i = q[j, iu_mod, tr]
@@ -437,13 +440,17 @@ if njit is not None:
             else:
                 for i in range(nlon):
                     ua_value = ua[j, i]
-                    iu = int((i + 1.0) - ua_value) - 1
-                    iu_mod = iu % nlon
-                    ip1 = (iu + 1) % nlon
+                    iu_mod = int((i + 1.0) - ua_value) - 1
+                    while iu_mod < 0:
+                        iu_mod += nlon
+                    while iu_mod >= nlon:
+                        iu_mod -= nlon
+                    ip1 = iu_mod + 1 if iu_mod < nlon - 1 else 0
+                    half_ua = 0.5 * ua_value
                     for tr in range(ntracer):
-                        q_center = q[j, i, tr]
-                        delta = ua_value * (q[j, iu_mod, tr] - q[j, ip1, tr])
-                        qqu[j, i, tr] = q_center + 0.5 * delta
+                        qqu[j, i, tr] = q[j, i, tr] + half_ua * (
+                            q[j, iu_mod, tr] - q[j, ip1, tr]
+                        )
 
     @njit(nogil=True, fastmath={"contract"}, pipeline_class=NoAliasCompiler)
     def _fused_qqv_row_xtp_dao2_serial(
@@ -522,11 +529,41 @@ if njit is not None:
                         qqv_row[i, tr] = q[j, i, tr]
 
             if j > j1p and j < j2p:
-                for i in range(nlon):
-                    im1 = (i - 1) % nlon
-                    ip1 = (i + 1) % nlon
-                    im2 = (i - 2) % nlon
-                    ip2 = (i + 2) % nlon
+                for i in range(2):
+                    im1 = i - 1 if i > 0 else nlon - 1
+                    ip1 = i + 1
+                    im2 = i - 2 + nlon
+                    ip2 = i + 2
+                    for tr in range(ntracer):
+                        q_im1 = qqv_row[im1, tr]
+                        q_i = qqv_row[i, tr]
+                        q_ip1 = qqv_row[ip1, tr]
+                        tmp = (
+                            8.0 * (q_ip1 - q_im1) + qqv_row[im2, tr] - qqv_row[ip2, tr]
+                        ) * r24
+                        pmax = max(q_im1, q_i, q_ip1) - q_i
+                        pmin = q_i - min(q_im1, q_i, q_ip1)
+                        bounded = min(abs(tmp), pmin, pmax)
+                        dcx_row[i, tr] = bounded if tmp >= 0.0 else -bounded
+                for i in range(2, nlon - 2):
+                    for tr in range(ntracer):
+                        q_im1 = qqv_row[i - 1, tr]
+                        q_i = qqv_row[i, tr]
+                        q_ip1 = qqv_row[i + 1, tr]
+                        tmp = (
+                            8.0 * (q_ip1 - q_im1)
+                            + qqv_row[i - 2, tr]
+                            - qqv_row[i + 2, tr]
+                        ) * r24
+                        pmax = max(q_im1, q_i, q_ip1) - q_i
+                        pmin = q_i - min(q_im1, q_i, q_ip1)
+                        bounded = min(abs(tmp), pmin, pmax)
+                        dcx_row[i, tr] = bounded if tmp >= 0.0 else -bounded
+                for i in range(nlon - 2, nlon):
+                    im1 = i - 1
+                    ip1 = i + 1 if i < nlon - 1 else 0
+                    im2 = i - 2
+                    ip2 = i + 2 - nlon
                     for tr in range(ntracer):
                         q_im1 = qqv_row[im1, tr]
                         q_i = qqv_row[i, tr]
@@ -542,82 +579,142 @@ if njit is not None:
             if j > js and j < jn:
                 if j == j1p or j == j2p:
                     for i in range(nlon):
-                        iu = (int((i + 1.0) - cx[j, i]) - 1) % nlon
+                        iu = int((i + 1.0) - cx[j, i]) - 1
+                        while iu < 0:
+                            iu += nlon
+                        while iu >= nlon:
+                            iu -= nlon
                         xm = xmass[j, i]
                         for tr in range(ntracer):
                             fx_row[i, tr] = qqv_row[iu, tr] * xm
                 elif j <= j1p + jvan or j >= j2p - jvan:
                     for i in range(nlon):
                         c = cx[j, i]
-                        iu = (int((i + 1.0) - c) - 1) % nlon
-                        sign_value = 1.0 if c >= 0.0 else -1.0
+                        iu = int((i + 1.0) - c) - 1
+                        while iu < 0:
+                            iu += nlon
+                        while iu >= nlon:
+                            iu -= nlon
+                        sign_c = (1.0 if c >= 0.0 else -1.0) - c
                         xm = xmass[j, i]
                         for tr in range(ntracer):
                             fx_row[i, tr] = (
-                                qqv_row[iu, tr] + dcx_row[iu, tr] * (sign_value - c)
+                                qqv_row[iu, tr] + dcx_row[iu, tr] * sign_c
                             ) * xm
                 else:
+                    al_prev = al_row[0]
+                    al_raw_cur = al_row[1]
+                    ar_prev = ar_row[0]
+                    a6_prev = a6_row[0]
+                    last = nlon - 1
+                    last_m1 = nlon - 2
+                    for tr in range(ntracer):
+                        qa_val = qqv_row[last, tr]
+                        dc_val = dcx_row[last, tr]
+                        al_val = (
+                            0.5 * (qqv_row[last_m1, tr] + qa_val)
+                            + (dcx_row[last_m1, tr] - dc_val) * r13
+                        )
+                        ar_val = (
+                            0.5 * (qa_val + qqv_row[0, tr])
+                            + (dc_val - dcx_row[0, tr]) * r13
+                        )
+                        al_raw_cur[tr] = ar_val
+                        a6_val = 3.0 * (qa_val + qa_val - (al_val + ar_val))
+                        da1 = ar_val - al_val
+                        da2 = da1 * da1
+                        a6da = a6_val * da1
+                        lt = a6da < -da2
+                        gt = (not lt) and (a6da > da2)
+                        a6_lt = 3.0 * (al_val - qa_val)
+                        a6_gt = 3.0 * (ar_val - qa_val)
+                        a6_nz = a6_lt if lt else (a6_gt if gt else a6_val)
+                        ar_nz = (al_val - a6_lt) if lt else ar_val
+                        al_nz = (ar_val - a6_gt) if gt else al_val
+                        is_zero = dc_val == 0.0
+                        al_prev[tr] = qa_val if is_zero else al_nz
+                        ar_prev[tr] = qa_val if is_zero else ar_nz
+                        a6_prev[tr] = 0.0 if is_zero else a6_nz
+
                     for i in range(nlon):
-                        im1 = (i - 1) % nlon
-                        for tr in range(ntracer):
-                            rval = 0.5 * (qqv_row[im1, tr] + qqv_row[i, tr])
-                            rval += (dcx_row[im1, tr] - dcx_row[i, tr]) * r13
-                            al_row[i, tr] = rval
-                            ar_row[im1, tr] = rval
-                    for i in range(nlon):
-                        for tr in range(ntracer):
-                            qa_val = qqv_row[i, tr]
-                            al_val = al_row[i, tr]
-                            ar_val = ar_row[i, tr]
-                            a6_val = 3.0 * (qa_val + qa_val - (al_val + ar_val))
-                            if dcx_row[i, tr] == 0.0:
-                                a6_row[i, tr] = 0.0
-                                al_row[i, tr] = qa_val
-                                ar_row[i, tr] = qa_val
-                            else:
-                                da1 = ar_val - al_val
-                                da2 = da1 * da1
-                                a6da = a6_val * da1
-                                if a6da < -da2:
-                                    a6_val = 3.0 * (al_val - qa_val)
-                                    ar_row[i, tr] = al_val - a6_val
-                                elif a6da > da2:
-                                    a6_val = 3.0 * (ar_val - qa_val)
-                                    al_row[i, tr] = ar_val - a6_val
-                                a6_row[i, tr] = a6_val
-                    for i in range(nlon):
+                        ip1 = i + 1 if i < nlon - 1 else 0
                         c = cx[j, i]
                         xm = xmass[j, i]
                         if c > 0.0:
-                            im1 = (i - 1) % nlon
+                            hc = 0.5 * c
+                            c_a6 = 1.0 - r23 * c
                             for tr in range(ntracer):
                                 fx_row[i, tr] = (
-                                    ar_row[im1, tr]
-                                    + 0.5
-                                    * c
-                                    * (
-                                        al_row[im1, tr]
-                                        - ar_row[im1, tr]
-                                        + a6_row[im1, tr] * (1.0 - r23 * c)
+                                    ar_prev[tr]
+                                    + hc * (
+                                        al_prev[tr] - ar_prev[tr] + a6_prev[tr] * c_a6
                                     )
                                 ) * xm
+                                qa_val = qqv_row[i, tr]
+                                dc_val = dcx_row[i, tr]
+                                al_val = al_raw_cur[tr]
+                                ar_val = (
+                                    0.5 * (qa_val + qqv_row[ip1, tr])
+                                    + (dc_val - dcx_row[ip1, tr]) * r13
+                                )
+                                al_raw_cur[tr] = ar_val
+                                a6_val = 3.0 * (qa_val + qa_val - (al_val + ar_val))
+                                da1 = ar_val - al_val
+                                da2 = da1 * da1
+                                a6da = a6_val * da1
+                                lt = a6da < -da2
+                                gt = (not lt) and (a6da > da2)
+                                a6_lt = 3.0 * (al_val - qa_val)
+                                a6_gt = 3.0 * (ar_val - qa_val)
+                                a6_nz = a6_lt if lt else (a6_gt if gt else a6_val)
+                                ar_nz = (al_val - a6_lt) if lt else ar_val
+                                al_nz = (ar_val - a6_gt) if gt else al_val
+                                is_zero = dc_val == 0.0
+                                al_prev[tr] = qa_val if is_zero else al_nz
+                                ar_prev[tr] = qa_val if is_zero else ar_nz
+                                a6_prev[tr] = 0.0 if is_zero else a6_nz
                         else:
+                            hc = 0.5 * c
+                            c_a6 = 1.0 + r23 * c
                             for tr in range(ntracer):
+                                qa_val = qqv_row[i, tr]
+                                dc_val = dcx_row[i, tr]
+                                al_val = al_raw_cur[tr]
+                                ar_val = (
+                                    0.5 * (qa_val + qqv_row[ip1, tr])
+                                    + (dc_val - dcx_row[ip1, tr]) * r13
+                                )
+                                al_raw_cur[tr] = ar_val
+                                a6_val = 3.0 * (qa_val + qa_val - (al_val + ar_val))
+                                da1 = ar_val - al_val
+                                da2 = da1 * da1
+                                a6da = a6_val * da1
+                                lt = a6da < -da2
+                                gt = (not lt) and (a6da > da2)
+                                a6_lt = 3.0 * (al_val - qa_val)
+                                a6_gt = 3.0 * (ar_val - qa_val)
+                                a6_nz = a6_lt if lt else (a6_gt if gt else a6_val)
+                                ar_nz = (al_val - a6_lt) if lt else ar_val
+                                al_nz = (ar_val - a6_gt) if gt else al_val
+                                is_zero = dc_val == 0.0
+                                al_lim = qa_val if is_zero else al_nz
+                                ar_lim = qa_val if is_zero else ar_nz
+                                a6_lim = 0.0 if is_zero else a6_nz
                                 fx_row[i, tr] = (
-                                    al_row[i, tr]
-                                    - 0.5
-                                    * c
-                                    * (
-                                        ar_row[i, tr]
-                                        - al_row[i, tr]
-                                        + a6_row[i, tr] * (1.0 + r23 * c)
-                                    )
+                                    al_lim - hc * (ar_lim - al_lim + a6_lim * c_a6)
                                 ) * xm
+                                al_prev[tr] = al_lim
+                                ar_prev[tr] = ar_lim
+                                a6_prev[tr] = a6_lim
             else:
                 for i in range(nlon):
                     ic = int(cx[j, i])
                     isav = i - ic
-                    iu_mod = (int((i + 1.0) - cx[j, i]) - 1) % nlon
+                    iu_mod = int((i + 1.0) - cx[j, i]) - 1
+                    while iu_mod < 0:
+                        iu_mod += nlon
+                    while iu_mod >= nlon:
+                        iu_mod -= nlon
                     rc = cx[j, i] - float(ic)
                     sign_value = 1.0 if rc >= 0.0 else -1.0
                     if j == j1p or j == j2p:
@@ -672,39 +769,66 @@ if njit is not None:
 
                 iu0 = int(np.rint(ua[j, i]))
                 ru = float(iu0) - ua[j, i]
-                iu = i - iu0
-                im1 = (iu - 1) % nlon
-                iu_mod = iu % nlon
-                ip1 = (iu + 1) % nlon
+                iu_mod = i - iu0
+                while iu_mod < 0:
+                    iu_mod += nlon
+                while iu_mod >= nlon:
+                    iu_mod -= nlon
+                im1 = iu_mod - 1 if iu_mod > 0 else nlon - 1
+                ip1 = iu_mod + 1 if iu_mod < nlon - 1 else 0
 
                 jv0 = int(np.rint(va[j, i]))
                 rv = float(jv0) - va[j, i]
                 jv = j - jv0
                 jm1 = jv - 1
                 jp1 = jv + 1
-                q_j_valid = jv >= 0 and jv < nlat
-                q_jm1_valid = jm1 >= 0 and jm1 < nlat
-                q_jp1_valid = jp1 >= 0 and jp1 < nlat
+                if jm1 >= 0 and jp1 < nlat:
+                    for tr in range(ntracer):
+                        q_orig = q[j, i, tr]
+                        dq1[j, i, tr] = q_orig * mass + (
+                            fx_row[i, tr] - fx_row[ip_fx, tr]
+                        )
 
-                for tr in range(ntracer):
-                    q_orig = q[j, i, tr]
-                    dq1[j, i, tr] = q_orig * mass + (fx_row[i, tr] - fx_row[ip_fx, tr])
+                        q_i = qqv_row[iu_mod, tr]
+                        q_ip1 = qqv_row[ip1, tr]
+                        q_im1 = qqv_row[im1, tr]
+                        a1x = 0.5 * (q_ip1 + q_im1) - q_i
+                        b1x = 0.5 * (q_ip1 - q_im1)
+                        c1x = q_i - qqv_row[i, tr]
+                        val = q_orig + (ru * (a1x * ru + b1x) + c1x)
 
-                    q_i = qqv_row[iu_mod, tr]
-                    q_ip1 = qqv_row[ip1, tr]
-                    q_im1 = qqv_row[im1, tr]
-                    a1x = 0.5 * (q_ip1 + q_im1) - q_i
-                    b1x = 0.5 * (q_ip1 - q_im1)
-                    c1x = q_i - qqv_row[i, tr]
-                    val = q_orig + (ru * (a1x * ru + b1x) + c1x)
+                        q_j = qqu[jv, i, tr]
+                        q_jp1 = qqu[jp1, i, tr]
+                        q_jm1 = qqu[jm1, i, tr]
+                        a1y = 0.5 * (q_jp1 + q_jm1) - q_j
+                        b1y = 0.5 * (q_jp1 - q_jm1)
+                        c1y = q_j - qqu[j, i, tr]
+                        q_ring[slot, i, tr] = val + (rv * (a1y * rv + b1y) + c1y)
+                else:
+                    q_j_valid = jv >= 0 and jv < nlat
+                    q_jm1_valid = jm1 >= 0 and jm1 < nlat
+                    q_jp1_valid = jp1 >= 0 and jp1 < nlat
+                    for tr in range(ntracer):
+                        q_orig = q[j, i, tr]
+                        dq1[j, i, tr] = q_orig * mass + (
+                            fx_row[i, tr] - fx_row[ip_fx, tr]
+                        )
 
-                    q_j = qqu[jv, i, tr] if q_j_valid else 0.0
-                    q_jp1 = qqu[jp1, i, tr] if q_jp1_valid else 0.0
-                    q_jm1 = qqu[jm1, i, tr] if q_jm1_valid else 0.0
-                    a1y = 0.5 * (q_jp1 + q_jm1) - q_j
-                    b1y = 0.5 * (q_jp1 - q_jm1)
-                    c1y = q_j - qqu[j, i, tr]
-                    q_ring[slot, i, tr] = val + (rv * (a1y * rv + b1y) + c1y)
+                        q_i = qqv_row[iu_mod, tr]
+                        q_ip1 = qqv_row[ip1, tr]
+                        q_im1 = qqv_row[im1, tr]
+                        a1x = 0.5 * (q_ip1 + q_im1) - q_i
+                        b1x = 0.5 * (q_ip1 - q_im1)
+                        c1x = q_i - qqv_row[i, tr]
+                        val = q_orig + (ru * (a1x * ru + b1x) + c1x)
+
+                        q_j = qqu[jv, i, tr] if q_j_valid else 0.0
+                        q_jp1 = qqu[jp1, i, tr] if q_jp1_valid else 0.0
+                        q_jm1 = qqu[jm1, i, tr] if q_jm1_valid else 0.0
+                        a1y = 0.5 * (q_jp1 + q_jm1) - q_j
+                        b1y = 0.5 * (q_jp1 - q_jm1)
+                        c1y = q_j - qqu[j, i, tr]
+                        q_ring[slot, i, tr] = val + (rv * (a1y * rv + b1y) + c1y)
 
             if j - j1p >= lag - 1:
                 j_flush = j - (lag - 1)
