@@ -4556,3 +4556,106 @@ over `bw=8`** (`754` vs `820 ms` at `N=512` emis; `186.6` vs `193.1 ms` at
 | `N=512` blocks16 (zero) | `1062.58 ms` (`482 tt/s`) | `848.68 ms` (`603 tt/s`) | **`750.66 ms` (`682 tt/s`)** | `716.69` | **`1.42x` (-29.4%)** | `EXACT` |
 | `N=512` blocks16 (emis) | `1177.86 ms` (`435 tt/s`) | `842.02 ms` (`608 tt/s`) | **`754.44 ms` (`679 tt/s`)** | `717.96` | **`1.56x` (-35.9%)** | `EXACT` |
 | `N=512` blocks16 (dense) | `1174.74 ms` (`436 tt/s`) | `872.69 ms` (`587 tt/s`) | **`774.72 ms` (`661 tt/s`)** | `745.21` | **`1.52x` (-34.1%)** | `EXACT` |
+
+## Kaya HPC CPU Benchmarking (AMD EPYC 9474F) and Vertical Fusion + Wave-Aware Block Width (2026-11-27)
+
+Benchmarked on UWA Kaya HPC (`k002` on `work`, `k011` on `ondemand`): dual-socket
+**AMD EPYC 9474F** (Genoa / Zen 4, 48 physical cores/socket = 96 cores, SMT off,
+native AVX-512, 1 MiB private L2/core, 512 MiB L3 across 16 × 32 MiB CCDs,
+1.5 TB DDR5-4800), Python `3.13.3`, NumPy `2.3.5`, Numba `0.68.1` (`omp` default).
+All timings are median of 5–7 repetitions after 2 warm-ups on the full
+`TPCORE -> VDIFF -> Convection` step with real GEOS-FP `2014-09-01T00:00Z`
+forcing (`2x2.5`, 47 lev, `fp64`).
+
+### 16-Core A/B on `k002` (`CPUs 80-95`, single socket): Pre-Opt (`6d5e964`) vs `51e18de`
+
+| Workers | Case | `6d5e964` (pre-opt) | `51e18de` | Throughput | Speedup |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| `w=8` | `N=24` spatial (emis) | `86.24 ms` | `82.26 ms` | `292 tt/s` | `1.05x` |
+| `w=8` | `N=512` `bw=8` (emis) | `1459.45 ms` | `867.50 ms` | `590 tt/s` | **`1.68x`** |
+| `w=8` | `N=512` `bw=16` (zero) | `1483.29 ms` | `645.14 ms` | `794 tt/s` | **`2.30x`** |
+| `w=8` | `N=512` `bw=16` (emis) | `1210.64 ms` | `712.63 ms` | `719 tt/s` | **`1.70x`** |
+| `w=8` | `N=512` `bw=32` (zero) | `991.57 ms` | **`540.61 ms`** | **`947 tt/s`** | **`1.83x`** |
+| `w=8` | `N=512` `bw=32` (emis) | `1097.38 ms` | **`620.31 ms`** | **`825 tt/s`** | **`1.77x`** |
+| `w=16` | `N=512` `bw=8` (emis) | `1012.53 ms` | `471.92 ms` | `1085 tt/s` | **`2.15x`** |
+| `w=16` | `N=512` `bw=16` (zero) | `855.64 ms` | `335.91 ms` | `1524 tt/s` | **`2.55x`** |
+| `w=16` | `N=512` `bw=16` (emis) | `785.61 ms` | `370.93 ms` | `1380 tt/s` | **`2.12x`** |
+| `w=16` | `N=512` `bw=32` (zero) | `650.90 ms` | **`305.81 ms`** | **`1674 tt/s`** | **`2.13x`** |
+| `w=16` | `N=512` `bw=32` (emis) | `595.92 ms` | **`327.61 ms`** | **`1563 tt/s`** | **`1.82x`** |
+
+Speedups on EPYC 9474F (`1.7x-2.55x`) exceeded i7-14700KF (`1.42x-1.58x`) because
+`NoAliasCompiler` + unit-stride lane loops unlocked native 512-bit `%zmm` codegen
+(verified via `inspect_asm()` on `znver4`: `6555` `%zmm` vs `1260` `%ymm`
+references in `_multi_block_transport_step_parallel`), and lower memory traffic
+lifted `8 -> 16` core scaling from `72-87%` (`6d5e964`) to `95-96%` (`51e18de`).
+Numba's default `omp` threading layer matched or beat `workqueue` across all
+tested cases (`omp` was `1.43x` faster on `N=24` spatial).
+
+### Operational Guidance on Multi-CCD EPYC Nodes
+
+At high core counts (`w=48` on `k011`), setting
+`OMP_PROC_BIND=close OMP_PLACES=cores` prevented OpenMP worker migration across
+CCDs/NUMA nodes, cutting `N=768 bw=16` zero-flux from `273.9 -> 180.7 ms`
+(`1.52x`) and `N=384 bw=8` emis from `200.4 -> 137.2 ms` (`1.46x`) while
+reducing run-to-run jitter to `< 1.2 ms`.
+
+### Roofline-Driven Optimizations (`feature/cpu-vertical-fusion-and-bw`)
+
+Roofline analysis of `N=768 bw=16` at 48 cores (`3.78 GB` per 3-D field, `10 S =
+37.8 GB` DRAM traffic per step, `~58%` of sustained single-socket DDR5 STREAM
+bandwidth) identified three portable, bitwise-exact improvements:
+
+1. **L2-fused `fzppm + qck_fill -> VDIFF -> Convection` per `(lat, tile)` strip**
+   (`src/wombat_transport/transport/tpcore/_kernels.py`,
+   `src/wombat_transport/transport/tpcore/_operator.py`,
+   `src/wombat_transport/transport/pbl/_operator.py`,
+   `src/wombat_transport/transport/_executor.py`):
+   - Computes `fzppm + qck_fill + /delp2` directly into L2-hot `qt[nlev, tile, lane]`
+     (reusing `qt` in-place for polar-adjacent rows `j=1` and `j=nlat-2`), runs
+     `VDIFF -> Convection` immediately on `qt`, and writes final `q` back while
+     hot in cache. Eliminates `dq1` DRAM writeback + re-read and `q` RFO
+     (`10 S -> 7 S`, `-30%` DRAM traffic) in both `blocks` and `spatial` modes.
+2. **Emissions fast path (`pbl/_operator.py`, `_executor.py`):**
+   - Hoisted `cgs_next == 0.0 and cgs_now == 0.0` outside the VDIFF tracer-lane
+     SIMD loop and moved the scalar `any_adjust = True` reduction out of the
+     inner vector loop.
+   - Replaced per-step single-threaded `np.zeros` + Python copy + `np.any` on
+     `surface_flux` in `apply_transport()` (`80-161 MB` at `N=768-1536`) with a
+     persistent workspace buffer packed in parallel
+     (`_pack_surface_flux_blocks_parallel`) plus per-block `block_has_flux`.
+3. **Wave-aware CPU block-width selector (`src/wombat_transport/runner.py`):**
+   - Replaced the hardcoded CPU `bw=8` default with `_select_cpu_block_width`,
+     minimizing critical-path lane work (`waves * bw`) across `(8, 12, 16, 32)`
+     on AVX-512 and `(8, 12, 16)` on AVX2 (e.g., `bw=12` for `N=512` on 48
+     cores, `bw=16` for `N=768` on 48 cores, `bw=32` for `N=512` on 16 cores or
+     `N=1536` on 48 cores).
+
+### 48-Core A/B on `k011` (`CPUs 3-47, 50-52`, `OMP_PROC_BIND=close OMP_PLACES=cores`)
+
+| Workers | Case | `51e18de` | After Vertical Fusion | Throughput | Speedup | Parity |
+| ---: | --- | ---: | ---: | ---: | ---: | :---: |
+| `w=16` | `N=24` spatial (zero) | `62.86 ms` | **`61.08 ms`** | `393 tt/s` | `1.03x` | `EXACT` |
+| `w=16` | `N=512` `bw=32` (zero) | `306.84 ms` | **`282.04 ms`** | **`1815 tt/s`** | **`1.09x` (-8.1%)** | `EXACT` |
+| `w=16` | `N=512` `bw=32` (emis) | `311.43 ms` | **`261.69 ms`** | **`1957 tt/s`** | **`1.19x` (-16.0%)** | `EXACT` |
+| `w=48` | `N=384` `bw=8` (emis) | `141.83 ms` | **`128.07 ms`** | **`2998 tt/s`** | **`1.11x` (-9.7%)** | `EXACT` |
+| `w=48` | `N=512` `bw=8` (emis) | `233.35 ms` | **`215.42 ms`** | `2377 tt/s` | **`1.08x` (-7.7%)** | `EXACT` |
+| `w=48` | `N=512` `bw=12` (zero) | `162.17 ms` | **`152.71 ms`** | **`3353 tt/s`** | **`1.06x` (-5.8%)** | `EXACT` |
+| `w=48` | `N=512` `bw=12` (emis) | `174.43 ms` | **`161.72 ms`** | **`3166 tt/s`** | **`1.08x` (-7.3%)** | `EXACT` |
+| `w=48` | `N=512` `bw=16` (emis) | `194.99 ms` | **`158.56 ms`** | **`3229 tt/s`** | **`1.23x` (-18.7%)** | `EXACT` |
+| `w=48` | `N=768` `bw=16` (zero) | `181.10 ms` | `184.33 ms` | `4166 tt/s` | `0.98x` | `EXACT` |
+| `w=48` | `N=768` `bw=16` (emis) | `223.84 ms` | **`171.97 ms`** | **`4466 tt/s`** | **`1.30x` (-23.2%)** | `EXACT` |
+| `w=48` | `N=768` `bw=16` (dense) | `211.07 ms` | **`189.23 ms`** | **`4059 tt/s`** | **`1.12x` (-10.3%)** | `EXACT` |
+| `w=48` | `N=1536` `bw=32` (zero) | `384.86 ms` | **`329.84 ms`** | **`4657 tt/s`** | **`1.17x` (-14.3%)** | `EXACT` |
+| `w=48` | `N=1536` `bw=32` (emis) | `417.26 ms` | **`338.02 ms`** | **`4544 tt/s`** | **`1.23x` (-19.0%)** | `EXACT` |
+
+Local desktop i7-14700KF (8 pinned P-cores) also improved cleanly across the
+board: `N=24` spatial emis `48.47 -> 40.33 ms` (`595 tt/s`, `-16.8%`), `N=128`
+`bw=16` emis `191.10 -> 176.19 ms` (`727 tt/s`, `-7.8%`), `N=512` `bw=16` zero
+`750.66 -> 717.16 ms` (`714 tt/s`), emis `754.44 -> 721.99 ms` (`672.1 ms`
+best), and dense `774.72 -> 695.23 ms` (`640.7 ms` best, `736 tt/s`, `-10.3%`).
+
+At `4657 tt/s` zero-flux (`109.9 ms` equiv. per 512 tracers) and `4544 tt/s`
+with emissions (`112.7 ms` equiv.), a single 48-core Kaya EPYC 9474F socket
+reaches `0.71x` of Kaya's V100-32GB (`6557 tt/s`) and `0.55x` of Kaya's MI210
+(`8453 tt/s`) in `fp64`, while 16 EPYC cores (`1957 tt/s`) surpass a desktop
+RTX 4070 Ti SUPER (`1884 tt/s`).

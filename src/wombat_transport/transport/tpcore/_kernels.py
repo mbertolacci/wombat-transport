@@ -2158,6 +2158,383 @@ if njit is not None:
                                 dq1[nlev - 2, j, i, tr] = qup - dup
                                 dq1[nlev - 1, j, i, tr] = 0.0
 
+    @njit(
+        nogil=True,
+        fastmath={"contract"},
+        pipeline_class=NoAliasCompiler,
+    )
+    def _fzppm_tile_to_vmr_qt(
+        delp1: np.ndarray,
+        delp2: np.ndarray,
+        wz: np.ndarray,
+        normalized_vertical_courant: np.ndarray,
+        has_precomputed_courant: bool,
+        dq1: np.ndarray,
+        q: np.ndarray,
+        j: int,
+        i0: int,
+        tlen: int,
+        do_fill_row: bool,
+        qt: np.ndarray,
+        dpi: np.ndarray,
+        dc: np.ndarray,
+        al: np.ndarray,
+        ar: np.ndarray,
+        a6: np.ndarray,
+        pf: np.ndarray,
+        col_neg: np.ndarray,
+    ) -> None:
+        """Run tiled FZPPM + optional vertical fill + /delp2 conversion into L2-hot qt."""
+        nlev = q.shape[0]
+        ntracer = q.shape[3]
+        r13 = 1.0 / 3.0
+        r23 = 2.0 / 3.0
+
+        for t in range(tlen):
+            i = i0 + t
+            for tr in range(ntracer):
+                qt[0, t, tr] = q[0, j, i, tr]
+        for k in range(1, nlev):
+            for t in range(tlen):
+                i = i0 + t
+                for tr in range(ntracer):
+                    qv = q[k, j, i, tr]
+                    qt[k, t, tr] = qv
+                    dpi[k - 1, t, tr] = qv - qt[k - 1, t, tr]
+
+        for k in range(1, nlev - 1):
+            for t in range(tlen):
+                i = i0 + t
+                dlp_km1 = delp1[k - 1, j, i]
+                dlp_k = delp1[k, j, i]
+                dlp_kp1 = delp1[k + 1, j, i]
+                c0 = dlp_k / (dlp_km1 + dlp_k + dlp_kp1)
+                c1 = (dlp_km1 + 0.5 * dlp_k) / (dlp_kp1 + dlp_k)
+                c2 = (dlp_kp1 + 0.5 * dlp_k) / (dlp_km1 + dlp_k)
+                for tr in range(ntracer):
+                    tmp = c0 * (c1 * dpi[k, t, tr] + c2 * dpi[k - 1, t, tr])
+                    q_center = qt[k, t, tr]
+                    q_prev = qt[k - 1, t, tr]
+                    q_next = qt[k + 1, t, tr]
+                    qmax = max(q_prev, q_center, q_next) - q_center
+                    qmin = q_center - min(q_prev, q_center, q_next)
+                    bounded = min(abs(tmp), qmax, qmin)
+                    dc[k, t, tr] = np.copysign(bounded, tmp)
+
+        for t in range(tlen):
+            i = i0 + t
+            dlp0 = delp1[0, j, i]
+            dlp1_i = delp1[1, j, i]
+            dlp2_i = delp1[2, j, i]
+            fac2 = (dlp1_i + dlp2_i) * (dlp0 + dlp1_i + dlp2_i)
+            top_ratio = (dlp1_i + dlp2_i) / (dlp0 + dlp1_i)
+            dlp_last = delp1[nlev - 1, j, i]
+            dlp_prev = delp1[nlev - 2, j, i]
+            bottom_ratio = (dlp_last * dlp_last) / (
+                (dlp_last + dlp_prev) * (2.0 * dlp_last + dlp_prev)
+            )
+            for tr in range(ntracer):
+                fac1 = dpi[1, t, tr] - dpi[0, t, tr] * top_ratio
+                aa = 3.0 * fac1 / fac2
+                bb = 2.0 * dpi[0, t, tr] / (dlp0 + dlp1_i)
+                bb -= r23 * aa * (2.0 * dlp0 + dlp1_i)
+                q0 = qt[0, t, tr]
+                al0 = q0 - dlp0 * (r13 * aa * dlp0 + 0.5 * bb)
+                al1 = dlp0 * (aa * dlp0 + bb) + al0
+                if q0 * al0 <= 0.0:
+                    al0 = 0.0
+                    dca0 = 0.0
+                else:
+                    dca0 = q0 - al0
+                al[0, t, tr] = al0
+                al[1, t, tr] = al1
+                ar[0, t, tr] = al1
+                dc[0, t, tr] = dca0
+
+                ql = qt[nlev - 1, t, tr]
+                fac1b = dpi[nlev - 2, t, tr] * bottom_ratio
+                arl = ql + fac1b
+                all_ = ql - (fac1b + fac1b)
+                if ql * arl <= 0.0:
+                    arl = 0.0
+                ar[nlev - 1, t, tr] = arl
+                al[nlev - 1, t, tr] = all_
+                ar[nlev - 2, t, tr] = all_
+                dc[nlev - 1, t, tr] = arl - ql
+
+        for k in range(2, nlev - 1):
+            for t in range(tlen):
+                i = i0 + t
+                dlp_km2 = delp1[k - 2, j, i]
+                dlp_km1 = delp1[k - 1, j, i]
+                dlp_k = delp1[k, j, i]
+                dlp_kp1 = delp1[k + 1, j, i]
+                c2 = 2.0 / (dlp_km2 + dlp_km1 + dlp_k + dlp_kp1)
+                a1 = (dlp_km2 + dlp_km1) / (2.0 * dlp_km1 + dlp_k)
+                a2 = (dlp_k + dlp_kp1) / (2.0 * dlp_k + dlp_km1)
+                c1_scale = dlp_km1 / (dlp_km1 + dlp_k)
+                for tr in range(ntracer):
+                    c1 = dpi[k - 1, t, tr] * c1_scale
+                    alk = qt[k - 1, t, tr] + c1 + c2 * (
+                        dlp_k * (c1 * (a1 - a2) + a2 * dc[k - 1, t, tr])
+                        - dlp_km1 * a1 * dc[k, t, tr]
+                    )
+                    al[k, t, tr] = alk
+                    ar[k - 1, t, tr] = alk
+
+        for kk in range(4):
+            if kk == 0:
+                k = 0
+            elif kk == 1:
+                k = nlev - 1
+            elif kk == 2:
+                k = 1
+            else:
+                k = nlev - 2
+            for t in range(tlen):
+                for tr in range(ntracer):
+                    qa = qt[k, t, tr]
+                    a6v = 3.0 * (qa + qa - (al[k, t, tr] + ar[k, t, tr]))
+                    if dc[k, t, tr] == 0.0:
+                        a6[k, t, tr] = 0.0
+                        al[k, t, tr] = qa
+                        ar[k, t, tr] = qa
+                    else:
+                        da1 = ar[k, t, tr] - al[k, t, tr]
+                        da2 = da1 * da1
+                        a6da = a6v * da1
+                        if a6da < -da2:
+                            a6v = 3.0 * (al[k, t, tr] - qa)
+                            ar[k, t, tr] = al[k, t, tr] - a6v
+                        elif a6da > da2:
+                            a6v = 3.0 * (ar[k, t, tr] - qa)
+                            al[k, t, tr] = ar[k, t, tr] - a6v
+                        a6[k, t, tr] = a6v
+
+        for k in range(2, nlev - 2):
+            for t in range(tlen):
+                for tr in range(ntracer):
+                    qq = qt[k, t, tr]
+                    dpi_km1 = dpi[k - 1, t, tr]
+                    dpi_k = dpi[k, t, tr]
+                    dca_km1 = dpi_km1 - dpi[k - 2, t, tr]
+                    qmp = qq + 2.0 * dpi_km1
+                    lac = qq + 1.5 * dca_km1 + 0.5 * dpi_km1
+                    qmin = min(qq, qmp, lac)
+                    qmax = max(qq, qmp, lac)
+                    arv = ar[k, t, tr]
+                    if arv < qmin:
+                        arv = qmin
+                    elif arv > qmax:
+                        arv = qmax
+                    ar[k, t, tr] = arv
+
+                    dca_kp1 = dpi[k + 1, t, tr] - dpi_k
+                    qmp = qq - 2.0 * dpi_k
+                    lac = qq + 1.5 * dca_kp1 - 0.5 * dpi_k
+                    qmin = min(qq, qmp, lac)
+                    qmax = max(qq, qmp, lac)
+                    alv = al[k, t, tr]
+                    if alv < qmin:
+                        alv = qmin
+                    elif alv > qmax:
+                        alv = qmax
+                    al[k, t, tr] = alv
+                    a6[k, t, tr] = 3.0 * (qq + qq - (arv + alv))
+
+        for t in range(tlen):
+            col_neg[t] = False
+
+        for t in range(tlen):
+            i = i0 + t
+            wzv = wz[0, j, i]
+            if has_precomputed_courant:
+                vc = normalized_vertical_courant[0, j, i]
+            elif wzv > 0.0:
+                vc = wzv / delp1[0, j, i]
+            else:
+                vc = wzv / delp1[1, j, i]
+            if vc > 0.0:
+                for tr in range(ntracer):
+                    val = ar[0, t, tr] + 0.5 * vc * (
+                        al[0, t, tr]
+                        - ar[0, t, tr]
+                        + a6[0, t, tr] * (1.0 - r23 * vc)
+                    )
+                    flux = wzv * val
+                    nv = dq1[0, j, i, tr] - flux
+                    qt[0, t, tr] = nv
+                    pf[t, tr] = flux
+                    if do_fill_row and nv < 0.0:
+                        col_neg[t] = True
+            else:
+                for tr in range(ntracer):
+                    val = al[1, t, tr] + 0.5 * vc * (
+                        al[1, t, tr]
+                        - ar[1, t, tr]
+                        - a6[1, t, tr] * (1.0 + r23 * vc)
+                    )
+                    flux = wzv * val
+                    nv = dq1[0, j, i, tr] - flux
+                    qt[0, t, tr] = nv
+                    pf[t, tr] = flux
+                    if do_fill_row and nv < 0.0:
+                        col_neg[t] = True
+
+        for k in range(1, nlev - 1):
+            for t in range(tlen):
+                i = i0 + t
+                wzv = wz[k, j, i]
+                if has_precomputed_courant:
+                    vc = normalized_vertical_courant[k, j, i]
+                elif wzv > 0.0:
+                    vc = wzv / delp1[k, j, i]
+                else:
+                    vc = wzv / delp1[k + 1, j, i]
+                if vc > 0.0:
+                    for tr in range(ntracer):
+                        val = ar[k, t, tr] + 0.5 * vc * (
+                            al[k, t, tr]
+                            - ar[k, t, tr]
+                            + a6[k, t, tr] * (1.0 - r23 * vc)
+                        )
+                        flux = wzv * val
+                        nv = dq1[k, j, i, tr] + (pf[t, tr] - flux)
+                        qt[k, t, tr] = nv
+                        pf[t, tr] = flux
+                        if do_fill_row and nv < 0.0:
+                            col_neg[t] = True
+                else:
+                    for tr in range(ntracer):
+                        val = al[k + 1, t, tr] + 0.5 * vc * (
+                            al[k + 1, t, tr]
+                            - ar[k + 1, t, tr]
+                            - a6[k + 1, t, tr] * (1.0 + r23 * vc)
+                        )
+                        flux = wzv * val
+                        nv = dq1[k, j, i, tr] + (pf[t, tr] - flux)
+                        qt[k, t, tr] = nv
+                        pf[t, tr] = flux
+                        if do_fill_row and nv < 0.0:
+                            col_neg[t] = True
+
+        for t in range(tlen):
+            i = i0 + t
+            for tr in range(ntracer):
+                nv = dq1[nlev - 1, j, i, tr] + pf[t, tr]
+                qt[nlev - 1, t, tr] = nv
+                if do_fill_row and nv < 0.0:
+                    col_neg[t] = True
+
+        if do_fill_row:
+            for t in range(tlen):
+                if not col_neg[t]:
+                    continue
+                for tr in range(ntracer):
+                    if qt[0, t, tr] < 0.0:
+                        qt[1, t, tr] += qt[0, t, tr]
+                        qt[0, t, tr] = 0.0
+                    for k in range(1, nlev - 1):
+                        if qt[k, t, tr] < 0.0:
+                            qup = qt[k - 1, t, tr]
+                            qly = -qt[k, t, tr]
+                            dup = min(qly, qup)
+                            qt[k - 1, t, tr] = qup - dup
+                            qt[k, t, tr] = dup - qly
+                            qt[k + 1, t, tr] += qt[k, t, tr]
+                            qt[k, t, tr] = 0.0
+                    if qt[nlev - 1, t, tr] < 0.0:
+                        qup = qt[nlev - 2, t, tr]
+                        qly = -qt[nlev - 1, t, tr]
+                        dup = min(qly, qup)
+                        qt[nlev - 2, t, tr] = qup - dup
+                        qt[nlev - 1, t, tr] = 0.0
+
+        for k in range(nlev):
+            for t in range(tlen):
+                inv_delp2 = 1.0 / delp2[k, j, i0 + t]
+                for tr in range(ntracer):
+                    val = qt[k, t, tr] * inv_delp2
+                    if val < 0.0:
+                        val = 1.0e-26
+                    qt[k, t, tr] = val
+
+    @njit(cache=True, nogil=True)
+    def _advect_tracers_horiz_fast_numba_kernel(
+        q: np.ndarray,
+        dq1: np.ndarray,
+        delp1: np.ndarray,
+        pu: np.ndarray,
+        xmass: np.ndarray,
+        ymass: np.ndarray,
+        cx: np.ndarray,
+        cy: np.ndarray,
+        geofac: np.ndarray,
+        geofac_pc: float,
+        ua: np.ndarray,
+        va: np.ndarray,
+        jn: np.ndarray,
+        js: np.ndarray,
+        area_1d: np.ndarray,
+        qqu: np.ndarray,
+        qqv: np.ndarray,
+        dcx: np.ndarray,
+        fx: np.ndarray,
+        al_x: np.ndarray,
+        ar_x: np.ndarray,
+        a6_x: np.ndarray,
+        dc_x: np.ndarray,
+        qa_x: np.ndarray,
+        y_work_8x: np.ndarray,
+        south_flux_y: np.ndarray,
+        north_flux_y: np.ndarray,
+        south_dao2_y: np.ndarray,
+        north_dao2_y: np.ndarray,
+    ) -> None:
+        nlev = q.shape[0]
+        for level in range(nlev):
+            _average_const_poles_batch_numba_kernel(q[level], delp1[level], area_1d)
+            _init_dq_mass_numba_kernel(q[level], dq1[level], delp1[level])
+            _calc_advec_cross_terms_batch_numba_kernel(
+                q[level],
+                ua[level],
+                va[level],
+                int(jn[level]),
+                int(js[level]),
+                qqu,
+                qqv,
+            )
+            _xyadv_dao2_apply_batch_numba_kernel(
+                q[level], qqu, qqv, ua[level], va[level], south_dao2_y, north_dao2_y
+            )
+            _xtp_batch_numba_kernel(
+                dq1[level],
+                qqv,
+                pu[level],
+                cx[level],
+                xmass[level],
+                int(jn[level]),
+                int(js[level]),
+                dcx,
+                fx,
+                al_x,
+                ar_x,
+                a6_x,
+                dc_x,
+                qa_x,
+            )
+            _ytp_streaming_batch_numba_kernel(
+                dq1[level],
+                qqu,
+                cy[level],
+                ymass[level],
+                geofac,
+                geofac_pc,
+                y_work_8x,
+                south_flux_y,
+                north_flux_y,
+            )
+
     @njit(cache=True, nogil=True)
     def _advect_tracers_fast_numba_kernel(
         q: np.ndarray,
@@ -2203,49 +2580,37 @@ if njit is not None:
         col_neg_z: np.ndarray,
         finalize_output: bool,
     ) -> None:
-        nlev = q.shape[0]
-        for level in range(nlev):
-            _average_const_poles_batch_numba_kernel(q[level], delp1[level], area_1d)
-            _init_dq_mass_numba_kernel(q[level], dq1[level], delp1[level])
-            _calc_advec_cross_terms_batch_numba_kernel(
-                q[level],
-                ua[level],
-                va[level],
-                int(jn[level]),
-                int(js[level]),
-                qqu,
-                qqv,
-            )
-            _xyadv_dao2_apply_batch_numba_kernel(
-                q[level], qqu, qqv, ua[level], va[level], south_dao2_y, north_dao2_y
-            )
-            _xtp_batch_numba_kernel(
-                dq1[level],
-                qqv,
-                pu[level],
-                cx[level],
-                xmass[level],
-                int(jn[level]),
-                int(js[level]),
-                dcx,
-                fx,
-                al_x,
-                ar_x,
-                a6_x,
-                dc_x,
-                qa_x,
-            )
-            _ytp_streaming_batch_numba_kernel(
-                dq1[level],
-                qqu,
-                cy[level],
-                ymass[level],
-                geofac,
-                geofac_pc,
-                y_work_8x,
-                south_flux_y,
-                north_flux_y,
-            )
+        _advect_tracers_horiz_fast_numba_kernel(
+            q,
+            dq1,
+            delp1,
+            pu,
+            xmass,
+            ymass,
+            cx,
+            cy,
+            geofac,
+            geofac_pc,
+            ua,
+            va,
+            jn,
+            js,
+            area_1d,
+            qqu,
+            qqv,
+            dcx,
+            fx,
+            al_x,
+            ar_x,
+            a6_x,
+            dc_x,
+            qa_x,
+            y_work_8x,
+            south_flux_y,
+            north_flux_y,
+            south_dao2_y,
+            north_dao2_y,
+        )
         _fzppm_tiled_batch_numba_kernel(
             delp1,
             wz,
@@ -2267,6 +2632,12 @@ if njit is not None:
 
 
 else:
+
+    def _fzppm_tile_to_vmr_qt(*args, **kwargs) -> None:
+        raise RuntimeError("numba is not available")
+
+    def _advect_tracers_horiz_fast_numba_kernel(*args, **kwargs) -> None:
+        raise RuntimeError("numba is not available")
 
     def _advect_tracers_fast_numba_kernel(*args, **kwargs) -> None:
         raise RuntimeError("numba is not available")

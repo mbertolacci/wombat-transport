@@ -44,6 +44,7 @@ from wombat_transport.transport import (
     run_transport_step_with_executor,
 )
 from wombat_transport.transport.numba_control import (
+    configure_numba_threads,
     numba_available_and_enabled,
     warn_if_numba_disabled,
 )
@@ -118,13 +119,22 @@ def _run_tracer_simulation(
         raise ValueError(
             "WOMBAT_TRANSPORT_EXECUTOR=blocks requires WOMBAT_NUMBA to be enabled"
         )
+    cpu_workers = (
+        configure_numba_threads(available=numba_transport)
+        if execution_backend == "cpu" and numba_transport
+        else 1
+    )
     block_width = (
         _cuda_block_width(
             initial_state.tracer_count,
             warp_size=_default_cuda_warp_size(),
         )
         if execution_backend == "cuda"
-        else _transport_block_width(parallel_strategy, initial_state.tracer_count)
+        else _transport_block_width(
+            parallel_strategy,
+            initial_state.tracer_count,
+            workers=cpu_workers,
+        )
     )
     state = initial_state.reblock(block_width)
     use_unified_numba = numba_transport and execution_backend == "cpu"
@@ -667,10 +677,53 @@ def _cuda_block_width(tracer_count: int, *, warp_size: int = 32) -> int:
     return _transport_block_width("blocks", tracer_count)
 
 
-def _transport_block_width(executor: str, tracer_count: int) -> int:
+def _cpu_has_avx512() -> bool:
+    try:
+        from llvmlite import binding as llvm
+
+        return bool(llvm.get_host_cpu_features().get("avx512f", False))
+    except Exception:
+        return False
+
+
+def _select_cpu_block_width(
+    tracer_count: int,
+    workers: int,
+    *,
+    avx512: bool = False,
+) -> int:
+    if tracer_count <= 8:
+        return 8
+    candidates = (8, 12, 16, 32) if avx512 else (8, 12, 16)
+    best_bw = 8
+    best_work = -1
+    for bw in candidates:
+        if bw > tracer_count and bw > 8:
+            continue
+        nblocks = (tracer_count + bw - 1) // bw
+        waves = (nblocks + workers - 1) // workers
+        work = waves * bw
+        if best_work < 0 or work < best_work or (work == best_work and bw > best_bw):
+            best_work = work
+            best_bw = bw
+    return best_bw
+
+
+def _transport_block_width(
+    executor: str,
+    tracer_count: int,
+    *,
+    workers: int | None = None,
+    avx512: bool | None = None,
+) -> int:
     configured = os.environ.get("WOMBAT_TRANSPORT_BLOCK_WIDTH")
     if configured is None or not configured.strip():
-        return tracer_count if executor == "spatial" else 8
+        if executor == "spatial":
+            return tracer_count
+        if workers is None:
+            return 8
+        use_avx512 = _cpu_has_avx512() if avx512 is None else bool(avx512)
+        return _select_cpu_block_width(tracer_count, max(1, workers), avx512=use_avx512)
     try:
         width = int(configured)
     except ValueError as exc:
