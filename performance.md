@@ -4659,3 +4659,39 @@ with emissions (`112.7 ms` equiv.), a single 48-core Kaya EPYC 9474F socket
 reaches `0.71x` of Kaya's V100-32GB (`6557 tt/s`) and `0.55x` of Kaya's MI210
 (`8453 tt/s`) in `fp64`, while 16 EPYC cores (`1957 tt/s`) surpass a desktop
 RTX 4070 Ti SUPER (`1884 tt/s`).
+
+### Roofline Measurements, Parallel NUMA First-Touch, and Horizontal TPCORE FMA (`2026-11-27`)
+
+Sustained STREAM Triad DRAM bandwidth measurements:
+- **Local i7-14700KF (8 pinned P-cores):** `58.3 GB/s` STREAM 3-array /
+  `77.8 GB/s` incl. x86 RFO. Per-stage split on `N=512 bw=16` (`af44f3f`):
+  Horizontal TPCORE `452.0 ms` (`64%` of kernel time: `fused_qqv_xtp_dao2`
+  `261.6 ms`, `ytp_stream` `121.3 ms`, `calc_qqu` `59.0 ms`, `poles` `4.4 ms`;
+  `29%` of STREAM BW) vs. fused Vertical+Physics `249.7 ms` zero / `250.0 ms`
+  emis (`36%`, `39%` of STREAM BW).
+- **Kaya EPYC 9474F (48 cores, `k011`, `OMP_PROC_BIND=close OMP_PLACES=cores`):**
+  `274.3 GB/s` STREAM / `365.7 GB/s` incl. RFO with parallel first-touch vs.
+  `233.5 GB/s` / `311.4 GB/s` with single-thread allocation (`-15%` NUMA
+  penalty across `46+2` split-socket allocations).
+
+Two low-complexity improvements were added on top of `af44f3f`:
+1. **Parallel NUMA first-touch** matching `for block in prange(nblock)` for
+   `TracerField.reblock()` (`fields.py`), `load_tpcore_workspace()`
+   (`tpcore/_operator.py`), and `make_transport_workspace()` (`_executor.py`).
+2. **Consistent FMA contraction (`fastmath={"contract"}`)** across all
+   horizontal TPCORE Numba kernels (matching `fzppm`, convection, and GEOS-Chem
+   Fortran `-ffp-contract=fast`), raising `multi_block` FMA count from
+   `94 -> 652` while staying within `7.8e-16` (~3.5 ULP) of unfused kernels and
+   `9.2e-18` (~0.1 ULP) of `run_transport_one_step`.
+
+Measured A/B gains vs `af44f3f`:
+- **Local 8 pinned P-cores (`i7-14700KF`):** `N=128 bw=16` zero `176.8 -> 164.4 ms`
+  (`159.5 ms` best, `778 tt/s`, `1.08x`); `N=512 bw=16` zero `717.2 -> 672.1 ms`
+  (`589.4 ms` best, `762 tt/s`, `1.07x`) and emis `722.0 -> 688.7 ms` (`660.3 ms`
+  best, `743 tt/s`, `1.05x`).
+- **Kaya 48 cores (`k011`, `CPUs 2-47, 50, 51`, pinned):** `N=768 bw=16` zero
+  `174.0 -> 164.4 ms` (**`4671 tt/s`**, `1.06x`), `N=768 bw=16` dense
+  `189.9 -> 181.7 ms` (`4227 tt/s`, `1.04x`), `N=1536 bw=32` emis
+  `368.2 -> 345.3 ms` (`4448 tt/s`, `1.07x`), `N=1536 bw=32` zero
+  `360.9 -> 353.0 ms` (`1.02x`), and `w=16` `N=512 bw=32` zero
+  `280.0 -> 270.9 ms` (`1890 tt/s`, `1.03x`).

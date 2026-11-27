@@ -185,6 +185,24 @@ class TracerField:
         ntime, nlev, nlat, nlon, _ = self.shape
         nblock = (self.tracer_count + block_width - 1) // block_width
         array_module = _storage_array_module(self._data)
+        if isinstance(self._data, np.ndarray) and self._data.dtype == np.float64 and nblock >= 2:
+            parallel_storage = _try_parallel_reblock(
+                self._data,
+                ntime,
+                nblock,
+                nlev,
+                nlat,
+                nlon,
+                block_width,
+                self.tracer_count,
+            )
+            if parallel_storage is not None:
+                return TracerField(
+                    names=self.names,
+                    data=parallel_storage,
+                    units=self.units,
+                    coords=self.coords,
+                )
         storage = array_module.zeros(
             (ntime, nblock, nlev, nlat, nlon, block_width),
             dtype=self._data.dtype,
@@ -210,6 +228,37 @@ class TracerField:
             units=self.units,
             coords=self.coords,
         )
+
+
+def _try_parallel_reblock(
+    source: np.ndarray,
+    ntime: int,
+    nblock: int,
+    nlev: int,
+    nlat: int,
+    nlon: int,
+    block_width: int,
+    tracer_count: int,
+) -> np.ndarray | None:
+    from wombat_transport.transport.numba_control import (
+        configure_numba_threads,
+        numba_available_and_enabled,
+        numba_thread_count,
+    )
+
+    if not numba_available_and_enabled() or numba_thread_count() <= 1:
+        return None
+    from wombat_transport.transport.tpcore._operator import _reblock_blocks_parallel
+
+    if _reblock_blocks_parallel is None:
+        return None
+    configure_numba_threads(available=True)
+    storage = np.empty(
+        (ntime, nblock, nlev, nlat, nlon, block_width),
+        dtype=np.float64,
+    )
+    _reblock_blocks_parallel(np.ascontiguousarray(source), storage, tracer_count)
+    return storage
 
 
 def _coerce_storage(values: ArrayStorage) -> ArrayStorage:

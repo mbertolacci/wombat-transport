@@ -7,7 +7,11 @@ from dataclasses import dataclass
 import numpy as np
 
 from wombat_transport.fields import TracerField
-from wombat_transport.transport.numba_control import configure_numba_threads
+from wombat_transport.transport.numba_control import (
+    configure_numba_threads,
+    numba_available_and_enabled,
+    numba_thread_count,
+)
 from wombat_transport.transport.convection import _operator as convection_operator
 from wombat_transport.transport.pbl import _operator as vdiff_operator
 from wombat_transport.transport.pbl._plan import VdiffPlan
@@ -114,13 +118,32 @@ def make_transport_workspace(
         *(np.empty((nblock, nlon, lane), dtype=np.float64) for _ in range(4)),
     )
     vdiff_tile_lon = min(nlon, vdiff_operator._VDIFF_LON_TILE)
+    qqu = np.empty((nblock, nlat, nlon, lane), dtype=np.float64)
+    qqv = np.empty((nblock, nlat, nlon, lane), dtype=np.float64)
+    surface_flux_blocks = np.empty((nblock, nlat, nlon, lane), dtype=np.float64)
+    if (
+        _first_touch_block_buffers_parallel is not None
+        and workers > 1
+        and nblock >= 2
+        and numba_available_and_enabled()
+        and numba_thread_count() == workers
+    ):
+        configure_numba_threads(available=True)
+        _first_touch_block_buffers_parallel(
+            tpcore.state_b,
+            qqu,
+            qqv,
+            surface_flux_blocks,
+        )
+    else:
+        surface_flux_blocks.fill(0.0)
     return TransportWorkspace(
         tpcore=tpcore,
         tpcore_plan=make_tpcore_plan_workspace(nlev, nlat, nlon),
         vdiff_plan=make_vdiff_plan_workspace(nlev, nlat, nlon),
         workers=workers,
-        qqu=np.empty((nblock, nlat, nlon, lane), dtype=np.float64),
-        qqv=np.empty((nblock, nlat, nlon, lane), dtype=np.float64),
+        qqu=qqu,
+        qqv=qqv,
         qqv_row_work=np.empty((workers, nlon, lane), dtype=np.float64),
         q_ring_work=np.empty(
             (workers, tpcore_operator._TPCORE_QQV_RING_CAP, nlon, lane),
@@ -156,7 +179,7 @@ def make_transport_workspace(
         conv_cmfmc_base=np.empty((nlat, nlon), dtype=np.float64),
         conv_inv_denom=np.empty((nlat, nlon), dtype=np.float64),
         conv_inv_denom_qc=np.empty((nlat, nlon), dtype=np.float64),
-        surface_flux_blocks=np.zeros((nblock, nlat, nlon, lane), dtype=np.float64),
+        surface_flux_blocks=surface_flux_blocks,
         block_has_flux=np.zeros(nblock, dtype=np.bool_),
         negative_counts=np.empty(nblock, dtype=np.int64),
     )
@@ -494,6 +517,21 @@ if njit is not None:
         return negative_count
 
     @njit(parallel=True, nogil=True, cache=True)
+    def _first_touch_block_buffers_parallel(
+        state_b: np.ndarray,
+        qqu: np.ndarray,
+        qqv: np.ndarray,
+        surface_flux_blocks: np.ndarray,
+    ) -> None:
+        """First-touch per-block buffers in parallel to match block worker NUMA locality."""
+        nblock = state_b.shape[0]
+        for block in prange(nblock):
+            state_b[block].fill(0.0)
+            qqu[block].fill(0.0)
+            qqv[block].fill(0.0)
+            surface_flux_blocks[block].fill(0.0)
+
+    @njit(parallel=True, nogil=True, cache=True)
     def _pack_surface_flux_blocks_parallel(
         src: np.ndarray,
         dst: np.ndarray,
@@ -707,6 +745,7 @@ if njit is not None:
     )
 
 else:
+    _first_touch_block_buffers_parallel = None
     _pack_surface_flux_blocks_parallel = None
     _multi_block_transport_step_serial = None
     _multi_block_transport_step_parallel = None
